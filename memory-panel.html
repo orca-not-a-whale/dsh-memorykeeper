@@ -75,6 +75,14 @@
     </div>
 
     <div class="card">
+      <h2>记忆分层</h2>
+      <div class="row"><span>压缩摘要</span><b id="summaries">—</b></div>
+      <div class="row"><span>核心记忆</span><b id="cores">—</b></div>
+      <div class="row"><span>摘要监听</span><b id="listener">—</b></div>
+      <div class="hint">摘要来自 DSH 自己的压缩事件，不重复抓上下文；核心记忆只在新会话带入一次。</div>
+    </div>
+
+    <div class="card">
       <h2>命中记录</h2>
       <div class="row"><span>今日命中</span><b id="todayHits">—</b></div>
       <div class="row"><span>屏蔽条数</span><b id="blocked">—</b></div>
@@ -130,6 +138,10 @@ function render(d) {
   document.getElementById("sessions").textContent = fmt(d.sessions);
   document.getElementById("snapshots").textContent = fmt(d.snapshots);
   document.getElementById("blocked").textContent = fmt(d.blocked);
+  document.getElementById("summaries").textContent = fmt(d.summaries);
+  document.getElementById("cores").textContent = fmt(d.cores);
+  const lsn = document.getElementById("listener");
+  if (lsn) lsn.textContent = d.summaryListener || "—";
   const t = d.today || {};
   document.getElementById("todayAdded").textContent = fmt(t.todayAdded);
   document.getElementById("todayHits").textContent = fmt(t.todayHits);
