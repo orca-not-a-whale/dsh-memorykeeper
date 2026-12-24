@@ -1,8 +1,8 @@
-# dsh-syncheart · 记忆管家（包名 dsh-memorykeeper）
+# dsh-memorykeeper · 记忆管家
 
 给 DSH 用的**本地长期记忆 sidecar**。原文只留 DSH 会话日志；记忆管家只做归档索引 + 按需检索 + 快照回滚。
 
-仓库：https://github.com/orca-not-a-whale/dsh-syncheart
+仓库：https://github.com/orca-not-a-whale/dsh-memorykeeper
 
 > v0.1（2026-12-24）· 手动版 · 开源前还在打磨
 
