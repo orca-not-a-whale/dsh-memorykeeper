@@ -11,39 +11,118 @@ window.__ModuleLoader__.load({
     const LINE = 'var(--dsw-alias-border-l1, #e3e6eb)';
     const CARD = 'var(--dsw-alias-bg-layer-1, #ffffff)';
     const BG = 'var(--dsw-alias-bg-base, #f5f6f8)';
+    const BLUE = '#2f6feb';
+    const AMBER = '#d97706';
 
-    const fmt = (n) => (n == null || Number.isNaN(Number(n)) ? '—' : Number(n).toLocaleString('zh-CN'));
-    const levelColor = (p) => (p >= 70 ? '#2f6feb' : '#16a34a');
+    const num = (n) => (n == null || Number.isNaN(Number(n)) ? '—' : Number(n).toLocaleString('zh-CN'));
+    const pad = (n) => String(n).padStart(2, '0');
+    const clock = (ts) => { const d = new Date(ts); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); };
+    const clockShort = (ts) => { const d = new Date(ts); return (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+    const secs = (ms) => (ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s');
+    const bytes = (n) => {
+      if (n == null) return '—';
+      if (n < 1024) return n + ' B';
+      if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+      return (n / 1048576).toFixed(1) + ' MB';
+    };
+
+    // 颜色只作语义反馈；到 70% 不是报警。85% 以上才转红。
+    const levelColor = (p) => (p >= 85 ? '#dc2626' : p >= 70 ? AMBER : '#16a34a');
     const levelWord = (p) => (p >= 70 ? '上下文准备压缩' : '正常');
-    const levelTip = (p) => (p >= 70 ? '到 70% 了：只是提示准备压缩上下文，不是报警。可以先 snapshot 留个底。' : '状态正常，不自动压缩。');
+    const levelNote = (p) => (p >= 85 ? '已到 85%：该收尾了，可以先 snapshot 留个底。' : p >= 70 ? '到 70% 了：准备压缩上下文，不是报警。' : '还有余量，不自动压缩。');
+
+    const CSS = '@keyframes mk-roll{from{transform:translateY(5px);opacity:.35}to{transform:translateY(0);opacity:1}}' +
+      '.mk-num{display:inline-block;animation:mk-roll 280ms ease}' +
+      '@media(max-width:1000px){.mk-grid{grid-template-columns:1fr!important}.mk-grid>section{grid-column:auto!important}}' +
+      'details>summary{cursor:pointer;user-select:none}';
+
+    function Icon(props) {
+      const paths = {
+        water: ['M10 2.8c2.6 3.3 4.7 5.8 4.7 8.3a4.7 4.7 0 0 1-9.4 0c0-2.5 2.1-5 4.7-8.3Z'],
+        archive: ['M3 6.5h14v10H3z', 'M2.5 3.5h15v3h-15z', 'M8 10h4'],
+        trend: ['M3 15l4-4 3 2 5-6'],
+        hits: ['M9 3.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z', 'M13.3 13.3L17 17'],
+      };
+      const size = props.size || 15;
+      return h('svg', { viewBox: '0 0 20 20', width: size, height: size, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, style: { flex: '0 0 auto', display: 'block' } },
+        (paths[props.name] || []).map((d, i) => h('path', { key: i, d: d })));
+    }
 
     function Card(props) {
-      return h('section', { style: Object.assign({ background: CARD, border: '1px solid ' + LINE, borderRadius: 14, padding: '16px 18px', minWidth: 0 }, props.style) },
-        h('div', { style: { fontSize: 12, letterSpacing: 1, color: SUB, marginBottom: 10, fontWeight: 600 } }, props.title),
-        props.children);
+      const base = { border: '1px solid ' + LINE, borderRadius: 14, padding: '14px 18px', minWidth: 0, display: 'flex', flexDirection: 'column', boxSizing: 'border-box' };
+      if (props.main) {
+        base.background = CARD;
+        base.borderTop = '3px solid ' + (props.accent || BLUE);
+        base.boxShadow = '0 1px 2px rgba(0,0,0,0.04)';
+      } else {
+        base.background = 'transparent';
+      }
+      if (props.style) Object.assign(base, props.style);
+      return h('section', { style: base },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, fontSize: 12.5, letterSpacing: 0.5, color: SUB, fontWeight: 600, marginBottom: 10 } },
+          h('span', { style: { display: 'inline-flex', color: props.accent || SUB } }, h(Icon, { name: props.icon, size: 15 })),
+          props.title),
+        h('div', { style: { flex: 1, minHeight: 0 } }, props.children));
     }
 
     function KV(props) {
-      return h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 12, padding: '7px 0', borderBottom: '1px dashed ' + LINE } },
-        h('span', { style: { color: SUB, fontSize: 13 } }, props.k),
-        h('b', { style: { fontWeight: 600, fontSize: 13 } }, props.v));
+      return h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 12, padding: '6px 0', borderBottom: '1px dashed ' + LINE } },
+        h('span', { style: { fontSize: 12.5, color: SUB, whiteSpace: 'nowrap' } }, props.k),
+        h('span', { key: String(props.v), className: 'mk-num', style: { fontSize: 13, fontWeight: props.strong ? 600 : 500, textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontFeatureSettings: '"tnum" 1' } }, props.v));
+    }
+
+    function Empty(props) {
+      return h('div', { style: { color: SUB, fontSize: 13, padding: '14px 0' } }, props.children || '暂无数据');
     }
 
     function Ring(props) {
       const pct = props.pct;
-      const r = 54, c = 2 * Math.PI * r;
-      const color = levelColor(pct);
-      return h('div', { style: { position: 'relative', width: 148, height: 148, flex: '0 0 auto', margin: '0 auto' } },
-        h('svg', { viewBox: '0 0 120 120', style: { display: 'block', width: '100%', height: '100%' } },
-          h('circle', { cx: 60, cy: 60, r: r, fill: 'none', stroke: 'rgba(128,128,128,0.18)', strokeWidth: 10 }),
-          h('circle', { cx: 60, cy: 60, r: r, fill: 'none', stroke: color, strokeWidth: 10, strokeLinecap: 'round', strokeDasharray: (c * Math.max(0, Math.min(100, pct)) / 100) + ' ' + c, transform: 'rotate(-90 60 60)' })),
+      const R = 52, W = 10, C = 2 * Math.PI * R;
+      const clamped = Math.max(0, Math.min(100, pct));
+      const col = levelColor(pct);
+      const pt = (p, r) => { const a = (p / 100 * 360 - 90) * Math.PI / 180; return [60 + Math.cos(a) * r, 60 + Math.sin(a) * r]; };
+      const tick = (p) => {
+        const a = pt(p, R - W / 2 - 1), b = pt(p, R + W / 2 + 1), t = pt(p, R + W / 2 + 11);
+        return h(React.Fragment, { key: 't' + p },
+          h('line', { x1: a[0], y1: a[1], x2: b[0], y2: b[1], stroke: TXT, strokeOpacity: 0.55, strokeWidth: 2 }),
+          h('text', { x: t[0], y: t[1], textAnchor: 'middle', dominantBaseline: 'middle', fontSize: 7.5, fill: SUB }, String(p)));
+      };
+      return h('div', { style: { position: 'relative', width: 168, height: 168, flex: '0 0 auto' } },
+        h('svg', { viewBox: '0 0 120 120', style: { display: 'block', width: '100%', height: '100%', overflow: 'visible' } },
+          h('circle', { cx: 60, cy: 60, r: R, fill: 'none', stroke: 'rgba(90,100,115,0.28)', strokeWidth: W }),
+          h('circle', { cx: 60, cy: 60, r: R, fill: 'none', stroke: col, strokeWidth: W, strokeLinecap: 'round', strokeDasharray: (C * clamped / 100) + ' ' + C, transform: 'rotate(-90 60 60)', style: { transition: 'stroke-dasharray 300ms ease, stroke 300ms ease' } }),
+          tick(70), tick(85)),
         h('div', { style: { position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' } },
-          h('div', { style: { fontSize: 30, fontWeight: 650, lineHeight: 1.1 } }, pct.toFixed(1) + '%'),
-          h('div', { style: { fontSize: 12, color: SUB, marginTop: 4 } }, '上下文已用')));
+          h('div', { className: 'mk-num', key: pct.toFixed(1), style: { fontSize: 30, fontWeight: 650, lineHeight: 1.05 } }, pct.toFixed(1) + '%'),
+          h('div', { style: { fontSize: 11.5, color: SUB, marginTop: 4 } }, '上下文已用')));
     }
 
-    function Empty(props) {
-      return h('div', { style: { color: SUB, fontSize: 13, padding: '18px 0' } }, props.children || '暂无数据');
+    function Trend(props) {
+      const rows = props.rows || [];
+      const maxAdded = Math.max(1, ...rows.map((r) => r.added || 0));
+      const maxHits = Math.max(1, ...rows.map((r) => r.hits || 0));
+      const barH = 86;
+      const totalAdded = rows.reduce((s, r) => s + (r.added || 0), 0);
+      const totalHits = rows.reduce((s, r) => s + (r.hits || 0), 0);
+      return h('div', null,
+        h('div', { style: { display: 'flex', gap: 14, alignItems: 'center', fontSize: 11.5, color: SUB, marginBottom: 8, flexWrap: 'wrap' } },
+          h('span', null, h('span', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: BLUE, marginRight: 5 } }), '新增条数'),
+          h('span', null, h('span', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: 2, background: AMBER, marginRight: 5 } }), '命中次数'),
+          h('span', { style: { marginLeft: 'auto', fontVariantNumeric: 'tabular-nums' } }, '7 日合计 ' + num(totalAdded) + ' 新增 · ' + num(totalHits) + ' 命中')),
+        h('div', { style: { display: 'flex', alignItems: 'flex-end', gap: 8 } },
+          rows.map((r) => h('div', { key: r.date, style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', alignItems: 'center' } },
+            h('div', { style: { display: 'flex', alignItems: 'flex-end', gap: 4, height: barH } },
+              h('div', { title: r.date + ' 新增 ' + num(r.added), style: { width: 10, minHeight: 2, height: Math.max(2, Math.round((r.added || 0) / maxAdded * barH)) + 'px', background: BLUE, borderRadius: '3px 3px 0 0', transition: 'height 300ms ease' } }),
+              h('div', { title: r.date + ' 命中 ' + num(r.hits), style: { width: 10, minHeight: 2, height: Math.max(2, Math.round((r.hits || 0) / maxHits * barH)) + 'px', background: AMBER, borderRadius: '3px 3px 0 0', transition: 'height 300ms ease' } })),
+            h('div', { style: { fontSize: 11, color: SUB, marginTop: 4, fontVariantNumeric: 'tabular-nums' } }, r.label)))));
+    }
+
+    function HealthLight(props) {
+      const x = props.health || {};
+      const ok = x.ok === true;
+      const label = ok ? 'WAL · 完整性 ok' : (x.integrity ? ('健康 ' + x.integrity + ' · WAL ' + (x.wal || '?')) : '健康检查中');
+      return h('div', { title: 'SQLite journal_mode 与 integrity_check', style: { display: 'flex', alignItems: 'center', gap: 7, padding: '5px 10px', border: '1px solid ' + (ok ? 'rgba(22,163,74,.35)' : 'rgba(220,38,38,.4)'), borderRadius: 999, fontSize: 12, color: ok ? '#15803d' : '#b91c1c', background: ok ? 'rgba(22,163,74,.08)' : 'rgba(220,38,38,.07)', whiteSpace: 'nowrap' } },
+        h('span', { style: { display: 'inline-block', width: 7, height: 7, borderRadius: '50%', background: ok ? '#16a34a' : '#dc2626' } }), label);
     }
 
     function MemoryPanel() {
@@ -62,9 +141,10 @@ window.__ModuleLoader__.load({
 
       if (!d) {
         return h('div', { style: { height: '100%', overflowY: 'auto', background: BG, color: TXT, padding: '26px 28px' } },
-          h('div', { style: { maxWidth: 1040, margin: '0 auto' } },
+          h('style', null, CSS),
+          h('div', { style: { maxWidth: 1080, margin: '0 auto' } },
             h('div', { style: { fontSize: 19, fontWeight: 650, marginBottom: 14 } }, '记忆管家'),
-            h(Card, { title: err ? '读取失败' : '读取中…' }, h(Empty, null, err || '正在读取 memory_keeper 的状态…'))));
+            h(Card, { title: err ? '读取失败' : '读取中…', icon: 'water' }, h(Empty, null, err || '正在读取 memory_keeper 的状态…'))));
       }
 
       const p = d.pressure || {};
@@ -72,59 +152,78 @@ window.__ModuleLoader__.load({
       const pct = hasPct ? p.percent : null;
       const t = d.today || {};
       const left = (p.pressureTokens != null && p.contextWindow) ? Math.max(0, p.contextWindow - p.pressureTokens) : null;
+      const ls = d.lastSync;
+      const lastSyncText = ls ? (clock(ls.at) + ' · ' + (typeof ls.ms === 'number' ? secs(ls.ms) : '耗时未记录')) : '—';
+      const sl = d.sessionList || [];
 
-      return h('div', { style: { height: '100%', overflowY: 'auto', background: BG, color: TXT, padding: '24px 28px 44px' } },
-        h('div', { style: { maxWidth: 1040, margin: '0 auto' } },
+      return h('div', { className: 'mk-root', style: { height: '100%', overflowY: 'auto', background: BG, color: TXT, padding: '24px 28px 44px', boxSizing: 'border-box' } },
+        h('style', null, CSS),
+        h('div', { style: { maxWidth: 1080, margin: '0 auto', width: '100%', minHeight: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'center' } },
 
-          h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', marginBottom: 4 } },
-            h('h1', { style: { fontSize: 20, fontWeight: 650, margin: 0 } }, '记忆管家'),
-            h('span', { style: { fontSize: 12, color: SUB } }, 'dsh-syncheart · 本地长期记忆 · 只读面板')),
-          h('div', { style: { fontSize: 12, color: SUB, marginBottom: 16 } },
-            'v' + (d.version || '?') + ' · 库结构 v' + (d.schemaVersion || '?') + (at ? ' · 读于 ' + at : '') + '（每 15 秒自动重读）' + (err ? ' · 上次失败：' + err : '')),
+          h('div', { style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, marginBottom: 14 } },
+            h('div', null,
+              h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' } },
+                h('h1', { style: { fontSize: 20, fontWeight: 650, margin: 0 } }, '记忆管家'),
+                h('span', { style: { fontSize: 12, color: SUB } }, 'dsh-syncheart · 本地长期记忆 · 只读面板')),
+              h('div', { style: { fontSize: 12, color: SUB, marginTop: 4 } },
+                'v' + (d.version || '?') + ' · 库结构 v' + (d.schemaVersion || '?') + (at ? ' · 读于 ' + at : '') + '（每 15 秒自动重读）' + (err ? ' · 上次失败：' + err : ''))),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 } },
+              h(HealthLight, { health: d.health }),
+              h('button', { onClick: load, style: { border: '1px solid ' + LINE, background: 'transparent', color: TXT, padding: '6px 11px', borderRadius: 8, cursor: 'pointer', fontSize: 12 } }, '重新读取'))),
 
-          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 14, marginBottom: 14 } },
-            h(Card, { title: '上下文占比' },
+          h('div', { className: 'mk-grid', style: { display: 'grid', gridTemplateColumns: 'repeat(12,minmax(0,1fr))', gap: 14, alignItems: 'stretch' } },
+
+            h(Card, { title: '上下文水位', icon: 'water', main: true, accent: hasPct ? levelColor(pct) : LINE, style: { gridColumn: 'span 6' } },
               hasPct
                 ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap' } },
                     h(Ring, { pct: pct }),
-                    h('div', { style: { flex: '1 1 160px', minWidth: 150 } },
-                      h('div', { style: { fontSize: 13, marginBottom: 8 } },
-                        '当前会话已用 ', h('b', null, pct.toFixed(1) + '%'),
-                        '，', h('b', { style: { color: levelColor(pct) } }, levelWord(pct))),
-                      h('div', { style: { fontSize: 12, color: SUB, lineHeight: 1.8 } },
-                        '上下文大小 ', h('b', null, fmt(p.contextWindow) + ' tokens'), ' · 已用 ', fmt(p.pressureTokens), ' tokens'),
-                      h('div', { style: { fontSize: 12, color: SUB, lineHeight: 1.8 } }, levelTip(pct)),
-                      p.notice ? h('div', { style: { fontSize: 12, color: levelColor(pct), marginTop: 6 } }, p.notice) : null))
-                : h(Empty, null, p.error || p.reason || '暂无数据')),
+                    h('div', { style: { flex: '1 1 190px', minWidth: 170 } },
+                      h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', marginBottom: 4 } },
+                        h('span', { className: 'mk-num', key: pct.toFixed(1), style: { fontSize: 24, fontWeight: 650, color: levelColor(pct) } }, pct.toFixed(1) + '%'),
+                        h('span', { style: { fontSize: 13, fontWeight: 600, color: levelColor(pct) } }, levelWord(pct))),
+                      h('div', { style: { fontSize: 12, color: SUB, lineHeight: 1.7, marginBottom: 8 } }, levelNote(pct)),
+                      h('div', { style: { fontSize: 13, marginBottom: 4, fontVariantNumeric: 'tabular-nums' } }, '已用 ' + num(p.pressureTokens) + ' / ' + num(p.contextWindow) + ' tokens'),
+                      h(KV, { k: '上下文大小', v: num(p.contextWindow) + ' tokens' }),
+                      h(KV, { k: '剩余', v: num(left) + ' tokens' })))
+                : h(Empty, null, p.reason || p.error || '暂无上下文数据（先调用一次 memory_keeper status）')),
 
-            h(Card, { title: 'Token 估算' },
-              hasPct
-                ? h('div', null,
-                    h('div', { style: { fontSize: 28, fontWeight: 650, lineHeight: 1.2 } }, fmt(p.pressureTokens), h('span', { style: { fontSize: 13, fontWeight: 400, color: SUB, marginLeft: 6 } }, '已用')),
-                    h('div', { style: { height: 12, borderRadius: 999, background: 'rgba(128,128,128,0.16)', overflow: 'hidden', margin: '14px 0 12px' } },
-                      h('div', { style: { width: Math.min(100, Math.max(0, pct)) + '%', height: '100%', borderRadius: 999, background: levelColor(pct) } })),
-                    h(KV, { k: '上下文大小', v: fmt(p.contextWindow) + ' tokens' }),
-                    h(KV, { k: '剩余', v: fmt(left) + ' tokens' }))
-                : h(Empty, null, '暂无 Token 数据')),
+            h(Card, { title: '今日归档', icon: 'archive', style: { gridColumn: 'span 6' } },
+              h(KV, { k: '索引总条数', v: num(d.indexed), strong: true }),
+              h(KV, { k: '今日新增', v: num(t.todayAdded) }),
+              (d.indexed > 0 && d.indexed === t.todayAdded) ? h('div', { style: { fontSize: 11.5, color: SUB, marginTop: 4 } }, '首次建索引：全部索引都是今天入库的。') : null,
+              h(KV, { k: '涉及会话', v: num(d.sessions) + ' 个' }),
+              h(KV, { k: '已保存快照', v: num(d.snapshots) + ' 个' }),
+              h(KV, { k: '库体积', v: bytes(d.storage && d.storage.dbBytes) }),
+              h(KV, { k: '快照体积', v: bytes(d.storage && d.storage.snapBytes) }),
+              h(KV, { k: '今日同步', v: num(t.todaySyncs) + ' 次' }),
+              h(KV, { k: '最近一次 sync', v: lastSyncText }),
+              h('details', { style: { marginTop: 8 } },
+                h('summary', { style: { fontSize: 12.5, color: SUB } }, '会话明细（' + sl.length + '）'),
+                h('div', { style: { marginTop: 6 } },
+                  sl.length
+                    ? sl.map((s) => h('div', { key: s.sessionId || s.id, title: s.sessionId || s.id, style: { display: 'flex', justifyContent: 'space-between', gap: 10, padding: '5px 0', borderBottom: '1px dashed ' + LINE, fontSize: 12 } },
+                        h('span', { style: { fontFamily: 'ui-monospace,Consolas,monospace', color: SUB } }, s.id),
+                        h('span', { style: { textAlign: 'right', fontVariantNumeric: 'tabular-nums' } }, num(s.indexed) + ' 条')))
+                    : h(Empty, null, '还没有 sync 过')))),
 
-          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 14, marginBottom: 14 } },
-            h(Card, { title: '今日归档' },
-              h(KV, { k: '索引总条数', v: fmt(d.indexed) }),
-              h(KV, { k: '涉及会话', v: fmt(d.sessions) }),
-              h(KV, { k: '已保存快照', v: fmt(d.snapshots) }),
-              h(KV, { k: '今日新增', v: fmt(t.todayAdded) })),
-            h(Card, { title: '命中记录' },
-              h('div', { style: { fontSize: 28, fontWeight: 650, lineHeight: 1.2 } }, fmt(t.todayHits), h('span', { style: { fontSize: 13, fontWeight: 400, color: SUB, marginLeft: 6 } }, '今日命中')),
-              h('div', { style: { fontSize: 12, color: SUB, margin: '8px 0 12px' } }, '由审计表当天 search / bring 累加'),
-              h(KV, { k: '今日同步', v: fmt(t.todaySyncs) + ' 次' }),
-              h(KV, { k: '屏蔽条数', v: fmt(d.blocked) }))),
+            h(Card, { title: '近 7 日趋势', icon: 'trend', style: { gridColumn: 'span 6' } },
+              h(Trend, { rows: d.trend || [] }),
+              h('div', { style: { fontSize: 11.5, color: SUB, marginTop: 8 } }, '按本地日统计 · 新增来自 sync，命中来自 search / bring')),
 
-          h(Card, { title: '一键导出' },
-            h('div', { style: { fontSize: 13, lineHeight: 1.8, color: SUB } }, '导出请走 memory_keeper 的 export 动作，生成 JSONL 只读副本；快照 snapshot 不等于导出。面板不提供任何写操作。'),
-            h('div', { style: { marginTop: 10 } },
-              h('button', { onClick: load, style: { border: '1px solid ' + LINE, background: 'transparent', color: TXT, padding: '6px 12px', borderRadius: 8, cursor: 'pointer', fontSize: 12.5 } }, '重新读取'))),
+            h(Card, { title: '命中记录', icon: 'hits', style: { gridColumn: 'span 6' } },
+              h('div', { style: { fontSize: 12.5, color: SUB, marginBottom: 2 } }, '最近 3 条 query（已剔除测试）'),
+              (d.recentHits && d.recentHits.length)
+                ? d.recentHits.map((x, i) => h('div', { key: i, style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 12, padding: '7px 0', borderBottom: '1px dashed ' + LINE } },
+                    h('span', null,
+                      h('span', { style: { color: SUB, fontSize: 11.5, marginRight: 8, fontVariantNumeric: 'tabular-nums' } }, clockShort(x.at)),
+                      h('span', { style: { fontSize: 13 } }, x.query || '—')),
+                    h('span', { style: { fontVariantNumeric: 'tabular-nums', fontSize: 13, fontWeight: 600, textAlign: 'right' } }, num(x.hits) + ' 条')))
+                : h(Empty, null, '还没有搜索记录'),
+              h('div', { style: { height: 8 } }),
+              h(KV, { k: '今日命中', v: num(t.todayHits) + ' 次' }),
+              h(KV, { k: '屏蔽条数', v: d.blocked ? (num(d.blocked) + ' 条') : '0 条，无屏蔽' }))),
 
-          h('div', { style: { marginTop: 18, textAlign: 'center', fontSize: 12, color: SUB } }, '只读面板 · 不自动注入 · 不自动切会话 · 不自动归档'))));
+          h('div', { style: { marginTop: 14, textAlign: 'center', fontSize: 12, color: SUB, lineHeight: 1.8 } }, '只读面板 · 不自动注入 · 不自动切会话 · 不自动归档 · 导出走 memory_keeper export（JSONL）')));
     }
 
     function MemoryIcon(props) {

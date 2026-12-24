@@ -68,6 +68,10 @@ function localDate() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
+function localDateAt(ts) {
+  const d = new Date(Number(ts));
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 function todayStart() {
   const d = new Date();
   d.setHours(0, 0, 0, 0);
@@ -199,12 +203,49 @@ export function apply(ctx, config) {
     try {
       for (const r of c.prepare("SELECT op, detail FROM audit WHERE at >= ?").all(from)) {
         let d = {}; try { d = JSON.parse(r.detail || "{}"); } catch {}
+        if (d.test === true) continue; // 测试调用不算今日真实命中
         if (r.op === "sync") { todaySyncs += 1; todayAdded += Number(d.added) || 0; }
         if (r.op === "search") { const n = Number(d.hits); if (n > 0) todayHits += n; }
         if (r.op === "bring") { const n = Number(d.hits); todayHits += n > 0 ? n : 1; }
       }
     } catch {}
     return { date: localDate(), todayAdded, todayHits, todaySyncs };
+  }
+
+  // 近 7 日（本地日）新增 / 命中，数据来自 audit；没有记录的日子就是 0。
+  function doTrend() {
+    const c = getDb();
+    const n = 7;
+    const d = new Date(); d.setHours(0, 0, 0, 0);
+    const days = [];
+    const map = new Map();
+    for (let i = n - 1; i >= 0; i--) {
+      const key = localDateAt(d.getTime() - i * 86400000);
+      const row = { date: key, label: key.slice(5), added: 0, hits: 0, syncs: 0 };
+      days.push(row); map.set(key, row);
+    }
+    try {
+      for (const r of c.prepare("SELECT at, op, detail FROM audit WHERE at >= ?").all(d.getTime() - (n - 1) * 86400000)) {
+        const e = map.get(localDateAt(r.at)); if (!e) continue;
+        let x = {}; try { x = JSON.parse(r.detail || "{}"); } catch {}
+        if (x.test === true) continue;
+        if (r.op === "sync") { e.syncs += 1; e.added += Number(x.added) || 0; }
+        if (r.op === "search") { const k = Number(x.hits); if (k > 0) e.hits += k; }
+        if (r.op === "bring") { const k = Number(x.hits); e.hits += k > 0 ? k : 1; }
+      }
+    } catch {}
+    return days;
+  }
+
+  let healthCache = null;
+  function getHealth(c) {
+    const now = Date.now();
+    if (healthCache && now - healthCache.at < 60000) return healthCache;
+    let integrity = "unknown", wal = "";
+    try { integrity = String(c.prepare("PRAGMA integrity_check").get()?.integrity_check || "unknown"); } catch { integrity = "error"; }
+    try { wal = String(c.prepare("PRAGMA journal_mode").get()?.journal_mode || ""); } catch {}
+    healthCache = { at: now, integrity, wal, ok: integrity === "ok" && String(wal).toLowerCase() === "wal" };
+    return healthCache;
   }
 
   function doStatus(sessionId, session) {
@@ -214,20 +255,43 @@ export function apply(ctx, config) {
     const blocked = Number(c.prepare("SELECT count(*) AS n FROM blocked").get().n);
     const snaps = Number(c.prepare("SELECT count(*) AS n FROM snapshots").get().n);
     let lastSync = null;
-    try { lastSync = c.prepare("SELECT at, detail FROM audit WHERE op='sync' ORDER BY id DESC LIMIT 1").get() || null; } catch {}
+    try {
+      const r = c.prepare("SELECT at, detail FROM audit WHERE op='sync' ORDER BY id DESC LIMIT 1").get();
+      if (r) { let x = {}; try { x = JSON.parse(r.detail || "{}"); } catch {} lastSync = { at: r.at, added: x.added ?? null, total: x.total ?? null, ms: typeof x.ms === "number" ? x.ms : null }; }
+    } catch {}
+    const today = doToday();
+    if (today.todayAdded > indexed) today.todayAdded = indexed;
+    let recentHits = [];
+    try {
+      for (const r of c.prepare("SELECT at, detail FROM audit WHERE op='search' ORDER BY id DESC LIMIT 30").all()) {
+        let x = {}; try { x = JSON.parse(r.detail || "{}"); } catch {}
+        if (x.test === true) continue;
+        recentHits.push({ at: r.at, query: String(x.query || ""), hits: Number(x.hits) || 0 });
+        if (recentHits.length >= 3) break;
+      }
+    } catch {}
+    let sessionList = [];
+    try { sessionList = c.prepare("SELECT session_id, indexed, last_seq, updated_at FROM sessions ORDER BY indexed DESC, updated_at DESC").all().map((r) => ({ id: shortSession(r.session_id), sessionId: r.session_id, indexed: Number(r.indexed) || 0, lastSeq: Number(r.last_seq) || 0, updatedAt: r.updated_at || 0 })); } catch {}
+    let dbBytes = null, snapBytes = 0;
+    try { dbBytes = fs.statSync(DB_PATH).size; } catch {}
+    try { for (const f of fs.readdirSync(SNAP_DIR)) { if (f.endsWith(".db")) { try { snapBytes += fs.statSync(path.join(SNAP_DIR, f)).size; } catch {} } } } catch {}
     let cur = null;
     if (sessionId) { try { cur = c.prepare("SELECT * FROM sessions WHERE session_id=?").get(sessionId) || null; } catch {} }
     return {
       ok: true, version: VERSION, schemaVersion: SCHEMA_VERSION, db: DB_PATH,
       indexed, sessions, blocked, snapshots: snaps,
-      today: doToday(),
+      today,
       currentSession: sessionId || null, currentSessionState: cur, lastSync,
+      recentHits, sessionList, trend: doTrend(),
+      storage: { dbBytes, snapBytes },
+      health: getHealth(c),
       pressure: doPressure(session),
     };
   }
 
   function doSync(sessionId, dryRun) {
     if (!sessionId) return { ok: false, error: "sync 需要 sessionId（一般用当前会话）" };
+    const t0 = Date.now();
     const all = readEntries(sessionId);
     if (all === null) return { ok: false, error: "找不到会话文件: " + sessionId };
     const c = getDb();
@@ -253,13 +317,16 @@ export function apply(ctx, config) {
         added++;
       }
       const maxSeq = all.length ? Math.max(...all.map((m) => m.seq)) : lastSeq;
+      // 计数不复用「上次的 indexed + added」——用 mem_fts 的真实条数重算，避免删行/重建后计数与表脱节。
+      const actualIndexed = Number(c.prepare("SELECT count(*) AS n FROM mem_fts WHERE session_id=?").get(sessionId).n);
       c.prepare(`INSERT INTO sessions(session_id,last_seq,indexed,updated_at) VALUES(?,?,?,?)
-        ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, indexed=sessions.indexed+excluded.indexed, updated_at=excluded.updated_at`)
-        .run(sessionId, maxSeq, added, Date.now());
+        ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, indexed=excluded.indexed, updated_at=excluded.updated_at`)
+        .run(sessionId, maxSeq, actualIndexed, Date.now());
       c.exec("COMMIT");
     } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
-    audit("sync", { sessionId, added, total: all.length });
-    return { ok: true, sessionId, added, totalTextMessages: all.length, lastSeq: all.length ? Math.max(...all.map((m) => m.seq)) : lastSeq };
+    const durationMs = Date.now() - t0;
+    audit("sync", { sessionId, added, total: all.length, ms: durationMs });
+    return { ok: true, sessionId, added, totalTextMessages: all.length, ms: durationMs, lastSeq: all.length ? Math.max(...all.map((m) => m.seq)) : lastSeq };
   }
 
   function doSearch(query, k) {
