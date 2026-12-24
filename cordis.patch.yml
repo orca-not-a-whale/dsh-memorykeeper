@@ -1,0 +1,5 @@
+# dsh-memorykeeper：记忆管家（Host-only，工具名 memory_keeper）
+- insert:
+    - id: dsh-memorykeeper
+      name: 'dsh-memorykeeper'
+      config: {}

@@ -1,0 +1,14 @@
+node_modules/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+.env
+.env.*
+keys.env
+secrets.*
+*.key
+*.pem
+*.log
+snapshots/
+*.bak*

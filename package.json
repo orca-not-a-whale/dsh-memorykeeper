@@ -1,0 +1,25 @@
+{
+  "name": "dsh-memorykeeper",
+  "version": "0.1.0",
+  "description": "记忆管家 —— 给 DSH 的本地长期记忆：原文只留 DSH，摘要只当线索；按需检索、可手动带入、可快照回滚。",
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.3.0-0 <0.4.0-0"
+  }
+}
