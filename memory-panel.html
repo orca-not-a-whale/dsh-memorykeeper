@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>记忆管家 · 面板</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --card:#fff; --line:#e3e6eb; --text:#1f2329; --sub:#6b7280;
+    --ok:#16a34a; --warn:#d97706; --crit:#dc2626; --brand:#2f6feb;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+  .wrap{max-width:960px;margin:0 auto;padding:24px 20px 40px}
+  h1{font-size:19px;margin:0 0 4px;font-weight:600}
+  .meta{color:var(--sub);font-size:12.5px;margin-bottom:18px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:720px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+  .card h2{font-size:13px;font-weight:600;color:var(--sub);margin:0 0 12px;
+           letter-spacing:.4px;text-transform:none}
+  .big{font-size:30px;font-weight:600;line-height:1.2}
+  .big small{font-size:14px;color:var(--sub);font-weight:400;margin-left:4px}
+  .bar{height:8px;border-radius:4px;background:#eef0f4;overflow:hidden;margin:12px 0 8px}
+  .bar > i{display:block;height:100%;border-radius:4px;background:var(--ok);transition:width .4s}
+  .bar.warn > i{background:var(--warn)}
+  .bar.crit > i{background:var(--crit)}
+  .row{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px dashed var(--line)}
+  .row:last-child{border-bottom:none}
+  .row b{font-weight:600}
+  .row span{color:var(--sub)}
+  .tag{display:inline-block;font-size:12px;padding:1px 7px;border-radius:10px;
+       background:#f0f2f5;color:var(--sub);margin-left:6px}
+  .tag.todo{background:#fff5e6;color:#b45309}
+  .tag.ok{background:#eaf7ee;color:var(--ok)}
+  .tag.warn{background:#fff5e6;color:var(--warn)}
+  .tag.crit{background:#fdecec;color:var(--crit)}
+  .note{font-size:12.5px;color:var(--sub);margin-top:10px}
+  .empty{color:var(--sub);font-size:13px;padding:10px 0}
+  .foot{margin-top:18px;font-size:12px;color:var(--sub);text-align:center}
+  .btn{border:1px solid var(--line);background:#fff;border-radius:7px;padding:7px 14px;
+       font-size:13px;cursor:pointer;color:var(--text)}
+  .btn:hover{border-color:var(--brand);color:var(--brand)}
+  .hint{font-size:12px;color:var(--sub);margin-top:8px;line-height:1.7}
+  code{background:#f0f2f5;padding:1px 5px;border-radius:4px;font-size:12.5px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>记忆管家</h1>
+  <div class="meta" id="meta">正在读取…</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>上下文占比</h2>
+      <div class="big" id="pct">—</div>
+      <div class="bar" id="pctBar"><i style="width:0%"></i></div>
+      <div class="note" id="pctNote"></div>
+    </div>
+
+    <div class="card">
+      <h2>Token 估算</h2>
+      <div class="big" id="tokens">—</div>
+      <div class="row"><span>总容量</span><b id="window">—</b></div>
+      <div class="row"><span>剩余</span><b id="left">—</b></div>
+    </div>
+
+    <div class="card">
+      <h2>今日归档</h2>
+      <div class="row"><span>索引总条数</span><b id="indexed">—</b></div>
+      <div class="row"><span>涉及会话</span><b id="sessions">—</b></div>
+      <div class="row"><span>已保存快照</span><b id="snapshots">—</b></div>
+      <div class="row"><span>今日新增</span><b id="todayAdded">—</b></div>
+    </div>
+
+    <div class="card">
+      <h2>命中记录</h2>
+      <div class="row"><span>今日命中</span><b id="todayHits">—</b></div>
+      <div class="row"><span>屏蔽条数</span><b id="blocked">—</b></div>
+      <div class="hint">命中数来自审计表当天 search / bring 的累加。</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <h2>一键导出</h2>
+    <div class="hint" id="exportHint">导出请走 memory_keeper 的 export 动作，生成 JSONL 只读副本；快照 snapshot 不等于导出。面板不提供任何写操作。</div>
+    <div style="margin-top:10px"><button class="btn" id="refresh">重新读取</button></div>
+  </div>
+
+  <div class="foot">只读面板 · 不自动注入 · 不自动切会话 · 不自动归档</div>
+</div>
+
+<script>
+const fmt = (n) => (n == null ? "—" : Number(n).toLocaleString("zh-CN"));
+
+function levelOf(p) {
+  if (p >= 85) return { cls: "crit", text: "critical", tip: "已到 85% 以上：先 snapshot 落盘，尽快收尾、手动开新会话。" };
+  if (p >= 70) return { cls: "warn", text: "warn", tip: "已到 70% 以上：建议先 snapshot，准备开新会话。" };
+  return { cls: "ok", text: "ok", tip: "状态正常，接近 70% 会提醒，不自动压缩。" };
+}
+
+function render(d) {
+  const p = d.pressure || {};
+  const pct = p.percent;
+
+  document.getElementById("meta").textContent =
+    `版本 ${d.version || "?"} · 库结构 v${d.schemaVersion || "?"} · 更新于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+
+  if (p.available && pct != null) {
+    const lv = levelOf(pct);
+    document.getElementById("pct").innerHTML = `${pct.toFixed(1)}<small>%</small>`;
+    const bar = document.getElementById("pctBar");
+    bar.className = "bar " + (lv.cls === "ok" ? "" : lv.cls);
+    bar.firstElementChild.style.width = Math.min(100, pct) + "%";
+    document.getElementById("pctNote").innerHTML =
+      `状态 <span class="tag ${lv.cls}">${lv.text}</span> ${lv.tip}`;
+
+    document.getElementById("tokens").innerHTML = `${fmt(p.pressureTokens)}<small>已用</small>`;
+    document.getElementById("window").textContent = fmt(p.contextWindow);
+    document.getElementById("left").textContent =
+      p.pressureTokens != null && p.contextWindow ? fmt(p.contextWindow - p.pressureTokens) : "—";
+  } else {
+    document.getElementById("pct").textContent = "暂无数据";
+    document.getElementById("pctNote").textContent = p.error || p.reason || "暂无数据";
+    document.getElementById("tokens").textContent = "暂无数据";
+  }
+
+  document.getElementById("indexed").textContent = fmt(d.indexed);
+  document.getElementById("sessions").textContent = fmt(d.sessions);
+  document.getElementById("snapshots").textContent = fmt(d.snapshots);
+  document.getElementById("blocked").textContent = fmt(d.blocked);
+  const t = d.today || {};
+  document.getElementById("todayAdded").textContent = fmt(t.todayAdded);
+  document.getElementById("todayHits").textContent = fmt(t.todayHits);
+}
+
+async function load() {
+  try {
+    // 相对当前页面路径取数：挂在 /memory-panel 或 /memory-panel/ 都能对上
+    const base = location.pathname.endsWith("/") ? location.pathname : location.pathname + "/";
+    const res = await fetch(base + "status", { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    render(await res.json());
+  } catch (e) {
+    document.getElementById("meta").textContent =
+      "读取失败：" + e.message + "（确认 DSH 已加载插件并打开面板）";
+  }
+}
+
+document.getElementById("refresh").addEventListener("click", load);
+load();
+</script>
+</body>
+</html>

@@ -1,17 +1,21 @@
-// dsh-memorykeeper v0.1 —— 「记忆管家」（2026-12-24）
+// dsh-memorykeeper v0.2 —— 「记忆管家」（2026-12-24）
 // 原则：原文归 DSH（session log 只追加，不复制、不改写）；本插件只做一个本地 sidecar 库：
 //   - FTS5/BM25 词面索引（引用 sessionId + seq，excerpt 用于显示）
-//   - 手动命令：status / sync / search / bring / snapshot / rollback / block / log
+//   - 手动命令：status / sync / search / bring / block / snapshot / rollback / log / export / check
+//   - v0.2 新增：status 数据口径（todayAdded / todayHits / token 估算）、export（JSONL 只读导出）、
+//     人话面板（独立只读 memory-panel.html）、配置校验、安装引导、人话报错
 //   - 不自动注入、不自动切会话、不自动归档；不联网；不读 key
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 export const inject = ["tools", "tokenMeter"];
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
+const VERSION = "0.2.0";
 const STOP = new Set((
   "什么 怎么 一个 我们 你们 他们 不是 就是 这个 那个 没有 你还 记得 知道 可以 还是 现在 今天 " +
   "时候 已经 自己 觉得 因为 所以 但是 如果 然后 这样 那样 一直 有点 真的 一下 还有 说的 不了 了吗 " +
@@ -50,21 +54,62 @@ function entryText(o) {
     const d = o.data || {};
     return textOfBlocks(d.content ?? d.message?.content ?? d.message);
   }
-  if (o.type === "assistant/message") {
-    return textOfBlocks(o.data?.message?.content);
-  }
+  if (o.type === "assistant/message") return textOfBlocks(o.data?.message?.content);
   return "";
 }
 function shortTime(ts) {
-  try { const d = new Date(Number(ts)); return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; } catch { return "?"; }
+  try {
+    const d = new Date(Number(ts));
+    return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  } catch { return "?"; }
 }
 function shortSession(id) { return String(id || "").replace(/^session-/, "").slice(0, 8); }
+function localDate() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function todayStart() {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+// 人话报错：把技术异常翻成能照着做的句子
+function humanizeError(e, action) {
+  const raw = String(e?.message || e || "");
+  if (/SQLITE_BUSY|database is locked/i.test(raw)) {
+    return "数据库被占用了（可能有另一个 DSH 实例在写）。等几秒重试，还不行就关掉多余的实例。";
+  }
+  if (/ENOENT|no such file/i.test(raw)) {
+    return "找不到文件。检查会话是否还在，或 dataDir 配置是否指对了目录。";
+  }
+  if (/zstd|ZSTD/i.test(raw)) {
+    return "会话日志解压失败，文件可能写了一半。稍后重试；持续失败就把这个会话跳过。";
+  }
+  if (/no such table|SQLITE_ERROR/i.test(raw)) {
+    return "本地库结构不对。删掉 memorykeeper.db 重新 sync 一次就能重建（原文都在 DSH 会话日志里，不会丢）。";
+  }
+  if (/unknown action/i.test(raw)) {
+    return raw;
+  }
+  return `${action} 出错了：${raw}。可以先 memory_keeper status 看看库是否正常。`;
+}
 
 export function apply(ctx, config) {
   const dataDir = (config && config.dataDir) || process.env.DSH_MEMORYKEEPER_DIR || path.join(os.homedir(), ".dsh", "memorykeeper");
   const DB_PATH = path.join(dataDir, "memorykeeper.db");
   const SNAP_DIR = path.join(dataDir, "snapshots");
+  const EXPORT_DIR = path.join(dataDir, "exports");
   fs.mkdirSync(SNAP_DIR, { recursive: true });
+  fs.mkdirSync(EXPORT_DIR, { recursive: true });
+
+  // 面板是 HTTP 页面，打开时没有 exec.agent 上下文。
+  // 这里缓存最近一次工具调用时的 session，让面板也能读到上下文水位。
+  let lastSession = null;
+  let lastSessionId = null;
+
+  // 路由注册结果，供 check 动作汇报（拿不到 webServer 时不静默失败）
+  const routeState = { ok: false, reason: "尚未注册", routes: [], errors: [] };
 
   let db = null;
   function getDb() {
@@ -76,11 +121,23 @@ export function apply(ctx, config) {
       CREATE TABLE IF NOT EXISTS blocked(id INTEGER PRIMARY KEY, at INTEGER, note TEXT);
       CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, at INTEGER, note TEXT);
       CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(tokens, session_id UNINDEXED, seq UNINDEXED, ts UNINDEXED, role UNINDEXED, text UNINDEXED, tokenize='unicode61');`);
+    // v0.1 -> v0.2 升级：FTS5 虚表不支持 ADD COLUMN，所以 role_id / workspace_id
+    // 不放在 mem_fts 上，单独用 meta 表存「列已预留」的事实，避免假承诺。
+    // 真正的多角色字段等 v0.3 再做（要重建表 + 迁移，不能靠 ALTER）。
+    db.exec(`CREATE TABLE IF NOT EXISTS mem_extra(
+      id INTEGER PRIMARY KEY,
+      role_id TEXT,
+      workspace_id TEXT
+    );`);
     db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('schemaVersion',?)").run(String(SCHEMA_VERSION));
+    db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('appVersion',?)").run(VERSION);
     return db;
   }
   function audit(op, detail) {
-    try { getDb().prepare("INSERT INTO audit(at,actor,op,detail) VALUES(?,?,?,?)").run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800)); } catch {}
+    try {
+      getDb().prepare("INSERT INTO audit(at,actor,op,detail) VALUES(?,?,?,?)")
+        .run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800));
+    } catch {}
   }
   function sessionFile(sessionId) {
     const root = path.join(os.homedir(), ".dsh", "sessions");
@@ -96,9 +153,8 @@ export function apply(ctx, config) {
     const f = sessionFile(sessionId);
     if (!f) return null;
     const buf = zlib.zstdDecompressSync(fs.readFileSync(f)).toString("utf8");
-    const lines = buf.split("\n");
     const out = [];
-    for (const ln of lines) {
+    for (const ln of buf.split("\n")) {
       if (!ln.trim()) continue;
       let o; try { o = JSON.parse(ln); } catch { continue; }
       if (o.type !== "user/message" && o.type !== "assistant/message") continue;
@@ -119,8 +175,7 @@ export function apply(ctx, config) {
       const pressureTokens = typeof p.pressureTokens === "number" ? p.pressureTokens : null;
       const contextWindow = typeof p.contextWindow === "number" ? p.contextWindow : null;
       const percent = pressureTokens != null && contextWindow ? Math.round((pressureTokens / contextWindow) * 1000) / 10 : null;
-      let level = "unknown";
-      let notice = null;
+      let level = "unknown", notice = null;
       if (percent != null) {
         if (percent >= 85) {
           level = "critical";
@@ -128,14 +183,28 @@ export function apply(ctx, config) {
         } else if (percent >= 70) {
           level = "warn";
           notice = `上下文已到 ${percent}%（≥70%）：记得先 memory_keeper snapshot，可以准备开新会话了。`;
-        } else {
-          level = "ok";
-        }
+        } else level = "ok";
       }
       return { available: true, pressureTokens, contextWindow, percent, level, notice };
     } catch (e) {
-      return { available: false, error: String(e?.message || e) };
+      return { available: false, error: humanizeError(e, "读取上下文水位") };
     }
+  }
+
+  // v0.2 数据口径：今日新增（按 audit 里今天 sync 的 added 累加）、今日命中（按 audit 里今天的 search/bring 累加）
+  function doToday() {
+    const c = getDb();
+    const from = todayStart();
+    let todayAdded = 0, todayHits = 0, todaySyncs = 0;
+    try {
+      for (const r of c.prepare("SELECT op, detail FROM audit WHERE at >= ?").all(from)) {
+        let d = {}; try { d = JSON.parse(r.detail || "{}"); } catch {}
+        if (r.op === "sync") { todaySyncs += 1; todayAdded += Number(d.added) || 0; }
+        if (r.op === "search") { const n = Number(d.hits); if (n > 0) todayHits += n; }
+        if (r.op === "bring") { const n = Number(d.hits); todayHits += n > 0 ? n : 1; }
+      }
+    } catch {}
+    return { date: localDate(), todayAdded, todayHits, todaySyncs };
   }
 
   function doStatus(sessionId, session) {
@@ -148,8 +217,13 @@ export function apply(ctx, config) {
     try { lastSync = c.prepare("SELECT at, detail FROM audit WHERE op='sync' ORDER BY id DESC LIMIT 1").get() || null; } catch {}
     let cur = null;
     if (sessionId) { try { cur = c.prepare("SELECT * FROM sessions WHERE session_id=?").get(sessionId) || null; } catch {} }
-    return { ok: true, version: "0.1.0", schemaVersion: SCHEMA_VERSION, db: DB_PATH, indexed, sessions, blocked, snapshots: snaps,
-      currentSession: sessionId || null, currentSessionState: cur, lastSync, pressure: doPressure(session) };
+    return {
+      ok: true, version: VERSION, schemaVersion: SCHEMA_VERSION, db: DB_PATH,
+      indexed, sessions, blocked, snapshots: snaps,
+      today: doToday(),
+      currentSession: sessionId || null, currentSessionState: cur, lastSync,
+      pressure: doPressure(session),
+    };
   }
 
   function doSync(sessionId, dryRun) {
@@ -162,8 +236,11 @@ export function apply(ctx, config) {
     const fresh = all.filter((m) => m.seq > lastSeq);
     if (dryRun) {
       const would = fresh.filter((m) => tokenize(m.text).length > 0);
-      return { ok: true, dryRun: true, sessionId, lastSeq, newMessages: fresh.length, wouldIndex: would.length,
-        preview: would.slice(0, 5).map((m) => ({ seq: m.seq, role: m.role, date: shortTime(m.ts), text: m.text.slice(0, 90) })) };
+      return {
+        ok: true, dryRun: true, sessionId, lastSeq,
+        newMessages: fresh.length, wouldIndex: would.length,
+        preview: would.slice(0, 5).map((m) => ({ seq: m.seq, role: m.role, date: shortTime(m.ts), text: m.text.slice(0, 90) })),
+      };
     }
     let added = 0;
     const ins = c.prepare("INSERT INTO mem_fts(tokens, session_id, seq, ts, role, text) VALUES(?,?,?,?,?,?)");
@@ -176,7 +253,9 @@ export function apply(ctx, config) {
         added++;
       }
       const maxSeq = all.length ? Math.max(...all.map((m) => m.seq)) : lastSeq;
-      c.prepare("INSERT INTO sessions(session_id,last_seq,indexed,updated_at) VALUES(?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, indexed=sessions.indexed+excluded.indexed, updated_at=excluded.updated_at").run(sessionId, maxSeq, added, Date.now());
+      c.prepare(`INSERT INTO sessions(session_id,last_seq,indexed,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, indexed=sessions.indexed+excluded.indexed, updated_at=excluded.updated_at`)
+        .run(sessionId, maxSeq, added, Date.now());
       c.exec("COMMIT");
     } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
     audit("sync", { sessionId, added, total: all.length });
@@ -190,9 +269,14 @@ export function apply(ctx, config) {
     const c = getDb();
     let rows = [];
     try {
-      rows = c.prepare("SELECT rowid AS id, session_id, seq, ts, role, text, bm25(mem_fts) AS rank FROM mem_fts WHERE mem_fts MATCH ? AND rowid NOT IN (SELECT id FROM blocked) ORDER BY rank LIMIT ?").all(match, Math.max(1, Math.min(20, Number(k) || 5)));
-    } catch (e) { return { ok: false, error: String(e?.message || e) }; }
-    const hits = rows.map((r) => ({ id: r.id, session: shortSession(r.session_id), seq: r.seq, date: shortTime(r.ts), role: r.role, score: Math.round(-Number(r.rank) * 1000) / 1000, text: String(r.text || "").slice(0, 220) }));
+      rows = c.prepare(`SELECT rowid AS id, session_id, seq, ts, role, text, bm25(mem_fts) AS rank
+        FROM mem_fts WHERE mem_fts MATCH ? AND rowid NOT IN (SELECT id FROM blocked)
+        ORDER BY rank LIMIT ?`).all(match, Math.max(1, Math.min(20, Number(k) || 5)));
+    } catch (e) { return { ok: false, error: humanizeError(e, "检索") }; }
+    const hits = rows.map((r) => ({
+      id: r.id, session: shortSession(r.session_id), seq: r.seq, date: shortTime(r.ts), role: r.role,
+      score: Math.round(-Number(r.rank) * 1000) / 1000, text: String(r.text || "").slice(0, 220),
+    }));
     audit("search", { query: String(query).slice(0, 80), hits: hits.length, ids: hits.map((h) => h.id) });
     return { ok: true, query, hits };
   }
@@ -202,7 +286,7 @@ export function apply(ctx, config) {
     const r = c.prepare("SELECT rowid AS id, session_id, seq, ts, role, text FROM mem_fts WHERE rowid=?").get(Number(id));
     if (!r) return { ok: false, error: "没有这条记忆: " + id };
     const b = c.prepare("SELECT 1 AS x FROM blocked WHERE id=?").get(Number(id));
-    audit("bring", { id: Number(id) });
+    audit("bring", { id: Number(id), hits: 1 });
     return { ok: true, id: r.id, session: shortSession(r.session_id), seq: r.seq, date: shortTime(r.ts), role: r.role, blocked: !!b, text: String(r.text || "").slice(0, 1500) };
   }
 
@@ -219,7 +303,8 @@ export function apply(ctx, config) {
     const file = path.join(SNAP_DIR, name);
     // 先记一行 snapshots 再 VACUUM，这样快照里包含它自己的记录（rollback 后还能再回滚到同一个快照）
     const info = c.prepare("INSERT INTO snapshots(name,at,note) VALUES(?,?,?)").run(name, Date.now(), String(note || "").slice(0, 120));
-    try { c.prepare("VACUUM INTO ?").run(file); } catch (e) { try { c.prepare("DELETE FROM snapshots WHERE id=?").run(info.lastInsertRowid); } catch {} throw e; }
+    try { c.prepare("VACUUM INTO ?").run(file); }
+    catch (e) { try { c.prepare("DELETE FROM snapshots WHERE id=?").run(info.lastInsertRowid); } catch {} throw e; }
     audit("snapshot", { id: Number(info.lastInsertRowid), name });
     return { ok: true, id: Number(info.lastInsertRowid), name, file, bytes: fs.statSync(file).size };
   }
@@ -230,31 +315,186 @@ export function apply(ctx, config) {
     if (!r) return { ok: false, error: "没有这个快照: " + id };
     const file = path.join(SNAP_DIR, r.name);
     if (!fs.existsSync(file)) return { ok: false, error: "快照文件不见了: " + file };
+    // 回滚前先自动打一份 pre-rollback 快照（唯一文件名），避免回滚本身不可逆
+    const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+    const preName = `snap-${stamp}-pre.db`;
+    const preFile = path.join(SNAP_DIR, preName);
+    let preId = null;
+    try {
+      preId = c.prepare("INSERT INTO snapshots(name,at,note) VALUES(?,?,?)")
+        .run(preName, Date.now(), `pre-rollback of ${r.name}`).lastInsertRowid;
+      c.prepare("VACUUM INTO ?").run(preFile);
+    } catch (e) {
+      try { if (preId !== null) c.prepare("DELETE FROM snapshots WHERE id=?").run(preId); } catch {}
+      try { fs.rmSync(preFile, { force: true }); } catch {}
+      throw new Error("回滚前的安全快照没打成，已中止回滚（原库未动）：" + String(e?.message || e));
+    }
     try { c.close(); } catch {}
     db = null;
     for (const ext of ["", "-wal", "-shm"]) { try { fs.rmSync(DB_PATH + ext, { force: true }); } catch {} }
     fs.copyFileSync(file, DB_PATH);
-    audit("rollback", { id: r.id, name: r.name });
-    return { ok: true, restored: r.name, at: shortTime(r.at) };
+    const nc = getDb();
+    try {
+      nc.prepare("INSERT INTO audit(at,actor,op,detail) VALUES(?,?,?,?)")
+        .run(Date.now(), "memorykeeper", "rollback", JSON.stringify({ id: r.id, name: r.name, preSnapshot: preName }));
+    } catch {}
+    return { ok: true, restored: r.name, at: shortTime(r.at), preSnapshot: preName };
   }
 
   function doLog(limit) {
     const rows = getDb().prepare("SELECT id, at, op, detail FROM audit ORDER BY id DESC LIMIT ?").all(Math.max(1, Math.min(50, Number(limit) || 10)));
-    return { ok: true, entries: rows.map((r) => ({ id: r.id, at: new Date(r.at).toLocaleString("zh-CN", { hour12: false }), op: r.op, detail: String(r.detail || "").slice(0, 200) })) };
+    return {
+      ok: true,
+      entries: rows.map((r) => ({
+        id: r.id, at: new Date(r.at).toLocaleString("zh-CN", { hour12: false }),
+        op: r.op, detail: String(r.detail || "").slice(0, 200),
+      })),
+    };
+  }
+
+  // v0.2 新增：只读导出。不复制原文（只导出索引里已有的展示文本），不动原库。
+  function doExport(sessionId, format) {
+    const c = getDb();
+    const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+    const rows = sessionId
+      ? c.prepare("SELECT rowid AS id, session_id, seq, ts, role, text FROM mem_fts WHERE session_id=? ORDER BY seq").all(sessionId)
+      : c.prepare("SELECT rowid AS id, session_id, seq, ts, role, text FROM mem_fts ORDER BY session_id, seq").all();
+    if (!rows.length) return { ok: false, error: "没有可导出的记忆" + (sessionId ? "（这个会话还没 sync？）" : "") };
+    const file = path.join(EXPORT_DIR, `memory-${sessionId ? shortSession(sessionId) + "-" : ""}${stamp}.jsonl`);
+    const lines = rows.map((r) => JSON.stringify({
+      id: r.id, session: shortSession(r.session_id), seq: r.seq,
+      date: shortTime(r.ts), role: r.role, text: r.text,
+    }));
+    fs.writeFileSync(file, lines.join("\n") + "\n", "utf8");
+    audit("export", { sessionId: sessionId || "all", count: rows.length, file });
+    return { ok: true, file, count: rows.length, scope: sessionId ? shortSession(sessionId) : "全部会话", note: "只读导出，原库未改动" };
+  }
+
+  // v0.2 新增：配置与数据自检，给人话结论
+  function doCheck() {
+    const c = getDb();
+    const problems = [];
+    const info = {};
+    // WAL 模式：本插件负责开启，check 只负责核对。
+    // 开启 WAL 是幂等操作；内存库/只读库会抛错，忽略即可。
+    try { c.exec("PRAGMA journal_mode = WAL"); } catch {}
+    try {
+      info.schemaVersion = Number(c.prepare("SELECT v FROM meta WHERE k='schemaVersion'").get()?.v || 0);
+      if (info.schemaVersion !== SCHEMA_VERSION) problems.push(`库结构版本 ${info.schemaVersion}，当前插件要 ${SCHEMA_VERSION}，需要重建索引。`);
+    } catch { problems.push("meta 表读不到，库可能损坏。"); }
+    try {
+      info.integrity = c.prepare("PRAGMA integrity_check").get()?.integrity_check;
+      if (info.integrity !== "ok") problems.push("SQLite 完整性检查未通过：" + info.integrity);
+    } catch (e) { problems.push("完整性检查失败：" + String(e?.message || e)); }
+    try { info.sessionsDir = fs.existsSync(path.join(os.homedir(), ".dsh", "sessions")); } catch {}
+    if (!info.sessionsDir) problems.push("找不到 ~/.dsh/sessions，sync 会读不到会话日志。");
+    try { info.dbBytes = fs.statSync(DB_PATH).size; } catch { problems.push("memorykeeper.db 还不存在，先 sync 一次。"); }
+    try { info.wal = c.prepare("PRAGMA journal_mode").get()?.journal_mode; } catch {}
+    if (String(info.wal).toLowerCase() !== "wal") problems.push("当前不是 WAL 模式，并发读写容易锁库，建议开启。");
+    // 面板路由没接上要主动喊出来，否则面板 404 也没人知道
+    info.routes = routeState.routes;
+    if (!routeState.ok) problems.push("面板路由没接上：" + routeState.reason);
+    const ok = problems.length === 0;
+    audit("check", { ok, problems: problems.length });
+    return {
+      ok, info,
+      verdict: ok ? "一切正常，可以正常用。" : "有 " + problems.length + " 处需要处理。",
+      problems,
+    };
+  }
+
+  // v0.2 新增：安装引导（给人看的第一步清单，不自动执行任何动作）
+  function doGuide() {
+    return {
+      ok: true,
+      steps: [
+        "1. 确认插件已作为 bundle 装进 desktop profile（engines.dsh 写 >=0.3.0-0 <0.4.0-0，别钉死 rc.4）。",
+        "2. 首次使用先跑 memory_keeper status，看 indexed 是不是 0。",
+        "3. indexed 为 0 时跑 memory_keeper sync，把当前会话文字灌进索引（可先 dryRun:true 预览）。",
+        "4. 想找回旧事就 memory_keeper search 关键词，再用 bring 取原文（最多 1500 字）。",
+        "5. 搜到不想要的旧事用 block 屏蔽，原文不会删，只是不再被检索到。",
+        "6. 重要操作前先 snapshot；回滚用 rollback，回滚前会自动再打一份 pre-rollback 快照。",
+        "7. 上下文到 70% 会提醒、85% 会强提醒——只提醒，不自动压缩、不自动切会话、不自动归档。",
+        "8. 需要把记忆带走就 export，导出 JSONL 只读副本，原库不动。",
+        "9. 怀疑库有问题跑 check，会告诉你哪一步不对、怎么修。",
+      ],
+      note: "以上全部是手动命令，本插件不会自己动手。",
+    };
+  }
+
+  // HTTP 路由：给面板提供取数入口。
+  // DSH 契约：ws.register({ kind: 'exact'|'prefix', path, handler(req,res) })，handler 用 Node 风格写 res。
+  // 拿不到 webServer 就把原因记进 routeState，check 会报出来，不静默失败。
+  function registerRoutes() {
+    const ws = ctx.webServer || (typeof ctx.get === "function" ? ctx.get("webServer") : null);
+    if (!ws || typeof ws.register !== "function") {
+      routeState.ok = false;
+      routeState.reason = "webServer 服务不可用，面板取不到数；可先用 memory_keeper status 查看";
+      return routeState;
+    }
+
+    let panelFile;
+    try { panelFile = path.join(path.dirname(fileURLToPath(import.meta.url)), "memory-panel.html"); }
+    catch { panelFile = path.join(process.cwd(), "memory-panel.html"); }
+
+    const sendHtml = (req, res) => {
+      let html;
+      try { html = fs.readFileSync(panelFile, "utf8"); }
+      catch (e) {
+        res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+        res.end("面板文件读不到：" + String(e?.message || e));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(html);
+    };
+
+    const sendStatus = (req, res) => {
+      let payload;
+      try { payload = JSON.stringify(doStatus(lastSessionId, lastSession), null, 2); }
+      catch (e) {
+        res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: humanizeError(e, "面板取数") }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.end(payload);
+    };
+
+    const defs = [
+      { kind: "exact", path: "/memory-panel", handler: sendHtml },
+      { kind: "exact", path: "/memory-panel/", handler: sendHtml },
+      { kind: "exact", path: "/memory-panel/status", handler: sendStatus },
+    ];
+
+    const disposers = [];
+    for (const route of defs) {
+      try {
+        const dispose = ws.register(route);
+        if (typeof dispose === "function") disposers.push(dispose);
+        routeState.routes.push(route.path);
+      } catch (e) {
+        routeState.errors.push(route.path + " → " + String(e?.message || e));
+      }
+    }
+    routeState.ok = routeState.errors.length === 0;
+    if (!routeState.ok) routeState.reason = "部分路由注册失败：" + routeState.errors.join("；");
+    routeState.dispose = () => { for (const d of disposers) { try { d(); } catch {} } };
+    return routeState;
   }
 
   const tool = {
     name: "memory_keeper",
     description:
-      "记忆管家（dsh-memorykeeper v0.1）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动注入、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么」时用。",
+      "记忆管家（dsh-memorykeeper v0.2）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动注入、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么」时用。",
     parameters: {
-      action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log"], required: true, description: "要做的动作" },
+      action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log", "export", "check", "guide"], required: true, description: "要做的动作" },
       query: { type: "string", description: "search 用：要搜的话题/关键词" },
       limit: { type: "number", description: "search 默认 5 条；log 默认 10 条" },
       id: { type: "number", description: "bring / block / rollback 用：记忆 id 或快照 id" },
       note: { type: "string", description: "block 备注 / snapshot 备注" },
       dryRun: { type: "boolean", description: "sync 用：只看会收几条，不写库" },
-      sessionId: { type: "string", description: "可选；不填用当前会话" },
+      sessionId: { type: "string", description: "可选；不填用当前会话。export 不填则导出全部" },
     },
     output: {
       schema: { type: "object", additionalProperties: true },
@@ -264,6 +504,8 @@ export function apply(ctx, config) {
     execute: async (args, exec) => {
       const a = args || {};
       const sessionId = a.sessionId || exec?.agent?.id || null;
+      // 缓存最近一次会话，面板通过 HTTP 打开时没有 exec.agent，靠这个补上下文水位
+      if (exec?.agent?.session) { lastSession = exec.agent.session; lastSessionId = exec.agent.id || sessionId; }
       let res;
       try {
         switch (a.action) {
@@ -275,12 +517,19 @@ export function apply(ctx, config) {
           case "rollback": res = doRollback(a.id); break;
           case "block": res = doBlock(a.id, a.note); break;
           case "log": res = doLog(a.limit); break;
-          default: res = { ok: false, error: "未知 action：" + String(a.action) };
+          case "export": res = doExport(a.sessionId || null, "jsonl"); break;
+          case "check": res = doCheck(); break;
+          case "guide": res = doGuide(); break;
+          default: res = { ok: false, error: "未知 action：" + String(a.action) + "。可用：status / sync / search / bring / snapshot / rollback / block / log / export / check / guide" };
         }
-      } catch (e) { res = { ok: false, error: String(e?.message || e) }; }
+      } catch (e) { res = { ok: false, error: humanizeError(e, String(a.action)) }; }
       return JSON.parse(JSON.stringify(res));
     },
   };
 
   ctx.effect(() => ctx.tools.register(tool));
+  ctx.effect(() => {
+    const st = registerRoutes();
+    return () => { try { st.dispose?.(); } catch {} };
+  });
 }

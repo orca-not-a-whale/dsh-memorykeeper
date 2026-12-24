@@ -1,13 +1,14 @@
 {
   "name": "dsh-memorykeeper",
-  "version": "0.1.0",
-  "description": "记忆管家 —— 给 DSH 的本地长期记忆：原文只留 DSH，摘要只当线索；按需检索、可手动带入、可快照回滚。",
+  "version": "0.2.0",
+  "description": "记忆管家 —— 给 DSH 的本地长期记忆：原文只留 DSH，摘要只当线索；按需检索、可手动带入、可快照回滚、只读导出。",
   "type": "module",
   "exports": {
     ".": "./index.js"
   },
   "files": [
     "index.js",
+    "memory-panel.html",
     "cordis.patch.yml",
     "README.md",
     "SECURITY.md",
