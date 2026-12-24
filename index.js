@@ -175,15 +175,15 @@ export function apply(ctx, config) {
       const pressureTokens = typeof p.pressureTokens === "number" ? p.pressureTokens : null;
       const contextWindow = typeof p.contextWindow === "number" ? p.contextWindow : null;
       const percent = pressureTokens != null && contextWindow ? Math.round((pressureTokens / contextWindow) * 1000) / 10 : null;
-      let level = "unknown", notice = null;
+      // 不报警：到 70% 只是提示「上下文准备压缩」；85% 也只是同一句话加个 snapshot 建议。
+      let level = "ok", notice = null;
       if (percent != null) {
-        if (percent >= 85) {
-          level = "critical";
-          notice = `上下文已到 ${percent}%（≥85%）：先 memory_keeper snapshot 落盘，尽快手动收尾、开新会话；本插件不会自动切换或归档。`;
-        } else if (percent >= 70) {
-          level = "warn";
-          notice = `上下文已到 ${percent}%（≥70%）：记得先 memory_keeper snapshot，可以准备开新会话了。`;
-        } else level = "ok";
+        if (percent >= 70) {
+          level = "compact-soon";
+          notice = percent >= 85
+            ? `上下文已到 ${percent}%：上下文准备压缩（可以先 memory_keeper snapshot 留个底）。`
+            : `上下文已到 ${percent}%：上下文准备压缩。`;
+        }
       }
       return { available: true, pressureTokens, contextWindow, percent, level, notice };
     } catch (e) {

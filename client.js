@@ -13,9 +13,9 @@ window.__ModuleLoader__.load({
     const BG = 'var(--dsw-alias-bg-base, #f5f6f8)';
 
     const fmt = (n) => (n == null || Number.isNaN(Number(n)) ? '—' : Number(n).toLocaleString('zh-CN'));
-    const levelColor = (p) => (p >= 85 ? '#dc2626' : p >= 70 ? '#d97706' : '#16a34a');
-    const levelWord = (p) => (p >= 85 ? 'critical' : p >= 70 ? 'warn' : 'ok');
-    const levelTip = (p) => (p >= 85 ? '已到 85% 以上：先 snapshot 落盘，尽快收尾、手动开新会话。' : p >= 70 ? '已到 70% 以上：建议先 snapshot，准备开新会话。' : '状态正常，接近 70% 会提醒，不自动压缩。');
+    const levelColor = (p) => (p >= 70 ? '#2f6feb' : '#16a34a');
+    const levelWord = (p) => (p >= 70 ? '上下文准备压缩' : '正常');
+    const levelTip = (p) => (p >= 70 ? '到 70% 了：只是提示准备压缩上下文，不是报警。可以先 snapshot 留个底。' : '状态正常，不自动压缩。');
 
     function Card(props) {
       return h('section', { style: Object.assign({ background: CARD, border: '1px solid ' + LINE, borderRadius: 14, padding: '16px 18px', minWidth: 0 }, props.style) },
@@ -90,7 +90,9 @@ window.__ModuleLoader__.load({
                     h('div', { style: { flex: '1 1 160px', minWidth: 150 } },
                       h('div', { style: { fontSize: 13, marginBottom: 8 } },
                         '当前会话已用 ', h('b', null, pct.toFixed(1) + '%'),
-                        '，状态 ', h('b', { style: { color: levelColor(pct) } }, levelWord(pct))),
+                        '，', h('b', { style: { color: levelColor(pct) } }, levelWord(pct))),
+                      h('div', { style: { fontSize: 12, color: SUB, lineHeight: 1.8 } },
+                        '上下文大小 ', h('b', null, fmt(p.contextWindow) + ' tokens'), ' · 已用 ', fmt(p.pressureTokens), ' tokens'),
                       h('div', { style: { fontSize: 12, color: SUB, lineHeight: 1.8 } }, levelTip(pct)),
                       p.notice ? h('div', { style: { fontSize: 12, color: levelColor(pct), marginTop: 6 } }, p.notice) : null))
                 : h(Empty, null, p.error || p.reason || '暂无数据')),
@@ -101,8 +103,8 @@ window.__ModuleLoader__.load({
                     h('div', { style: { fontSize: 28, fontWeight: 650, lineHeight: 1.2 } }, fmt(p.pressureTokens), h('span', { style: { fontSize: 13, fontWeight: 400, color: SUB, marginLeft: 6 } }, '已用')),
                     h('div', { style: { height: 12, borderRadius: 999, background: 'rgba(128,128,128,0.16)', overflow: 'hidden', margin: '14px 0 12px' } },
                       h('div', { style: { width: Math.min(100, Math.max(0, pct)) + '%', height: '100%', borderRadius: 999, background: levelColor(pct) } })),
-                    h(KV, { k: '总容量', v: fmt(p.contextWindow) }),
-                    h(KV, { k: '剩余', v: fmt(left) }))
+                    h(KV, { k: '上下文大小', v: fmt(p.contextWindow) + ' tokens' }),
+                    h(KV, { k: '剩余', v: fmt(left) + ' tokens' }))
                 : h(Empty, null, '暂无 Token 数据')),
 
           h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 14, marginBottom: 14 } },
