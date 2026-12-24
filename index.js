@@ -426,7 +426,9 @@ export function apply(ctx, config) {
   // DSH 契约：ws.register({ kind: 'exact'|'prefix', path, handler(req,res) })，handler 用 Node 风格写 res。
   // 拿不到 webServer 就把原因记进 routeState，check 会报出来，不静默失败。
   function registerRoutes() {
-    const ws = ctx.webServer || (typeof ctx.get === "function" ? ctx.get("webServer") : null);
+    // 不把 webServer 写进 inject（没有 Web 的宿主也要能加载），所以不能用 ctx.webServer 直读，
+    // 只能走可选访问 ctx.get("webServer")；直接读未 inject 的服务会抛 "cannot get property ... without inject"。
+    const ws = typeof ctx.get === "function" ? ctx.get("webServer") : null;
     if (!ws || typeof ws.register !== "function") {
       routeState.ok = false;
       routeState.reason = "webServer 服务不可用，面板取不到数；可先用 memory_keeper status 查看";
