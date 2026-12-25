@@ -4,7 +4,7 @@
 
 仓库：https://github.com/orca-not-a-whale/dsh-memorykeeper
 
-> v0.6.2（2026-12-25）· 修正偏好注入同版本撤回 + 旧压缩摘要回填；手动为主 + 消息驱动增量同步 + 只读浏览 + 长期偏好
+> v0.7.0（2026-12-26）· 面板可读写偏好（审核闭环）+ 偏好注入同版本持续生效 + 旧压缩摘要回填；手动为主 + 消息驱动增量同步 + 长期偏好
 
 ## 原则
 
@@ -99,6 +99,17 @@
 - 注入文案写明「仅在本轮指令没有覆盖时参考；冲突时以本轮为准」
 - `pref-mute` 单轮静音，下一轮自动恢复
 
+## v0.7 新增（面板写入口）
+
+- 面板新增「长期偏好」tab：候选/已生效分列，带确认、驳回、编辑、改范围、置顶、删除按钮，以及总开关和单轮静音
+- 写入口是 `POST /memory-panel/pref`，不是 GET；GET/PUT/DELETE 一律 405
+- 请求体上限 64 KB，超限返回 413 而不是掐断连接；坏 JSON 返回 400
+- `action` 走白名单（list/add/confirm/reject/edit/scope/pin/delete/on/mute），`id` 必须是正整数
+- 路由不传 `auth`，沿用宿主默认的 `required` 策略，仍走 DSH 登录态
+- 写操作全部复用内部 `doPref*` 函数，事务、`summaries_fts`、`audit` 行为与工具调用一致
+- 删除与驳回在面板上二次确认，成功后自动重读列表
+- 面板路由是精确路径，挂载前缀变化时 `fetch` 的绝对路径需要同步调整
+
 ## 数据
 
 - `memorykeeper.db`：SQLite（FTS5，schema 5）
@@ -124,6 +135,7 @@
 | `tests/migration.test.mjs` | schema 3 旧库迁移、迁移前快照登记、原始正文不动、旧摘要可搜、回滚 |
 | `tests/prefs.test.mjs` | 注入分节 order 3300、默认关闭、候选不生效、确认生效、驳回/编辑/改范围/置顶/删除/静音、规则采集、敏感过滤、条数预算 |
 | `tests/backfill.test.mjs` | 旧摘要回填幂等、dryRun 不写库、指定不存在会话时报错 |
+| `tests/panel-pref-route.test.mjs` | 面板写路由：非 POST 405、坏 JSON 400 不落库、action 白名单、id 校验、64 KB 上限、候选→确认→列表变化→静音→开关闭环、确认后注入不撤回 |
 
 测试只用临时 dataDir，不碰真实 `~/.dsh/memorykeeper`。
 
@@ -131,6 +143,7 @@
 
 - 多角色 / 多工作区隔离（`role_id` / `workspace_id`）只在 `mem_extra` 与 `prefs` 预留，`mem_fts` 侧逻辑未启用
 - 偏好注入默认关闭，需要 `pref-on` 打开；不开则完全不进 system prompt
+- 面板写入口只覆盖偏好；核心记忆与摘要的编辑仍走 `memory_keeper` 工具
 - 没有向量检索、时间衰减、加密
 - `wake` 里的活跃待办依赖宿主 goals 服务，宿主没有该服务时如实标为不可用
 

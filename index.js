@@ -1,4 +1,4 @@
-// dsh-memorykeeper v0.6.2 —— 「记忆管家」（2026-12-25）
+// dsh-memorykeeper v0.7.0 —— 「记忆管家」（2026-12-26）
 // 原则：原文归 DSH（session log 只追加，不复制、不改写）；本插件只做一个本地 sidecar 库：
 //   - FTS5/BM25 词面索引（引用 sessionId + seq，excerpt 用于显示）
 //   - 手动命令：status / sync / search / bring / block / snapshot / rollback / log / export / check
@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 export const inject = ["tools", "tokenMeter", "systemPrompt"];
 
 const SCHEMA_VERSION = 5;
-const VERSION = "0.6.2";
+const VERSION = "0.7.0";
 const STOP = new Set((
   "什么 怎么 一个 我们 你们 他们 不是 就是 这个 那个 没有 你还 记得 知道 可以 还是 现在 今天 " +
   "时候 已经 自己 觉得 因为 所以 但是 如果 然后 这样 那样 一直 有点 真的 一下 还有 说的 不了 了吗 " +
@@ -1005,6 +1005,7 @@ export function apply(ctx, config) {
       FROM prefs ${onlyPending ? "WHERE status='pending_review'" : ""} ORDER BY status, pinned DESC, at DESC LIMIT 50`).all();
     return {
       ok: true, count: rows.length, enabled: prefState.enabled,
+      muteOnce: prefState.muteOnce, version: prefState.version,
       items: rows.map((r) => ({
         id: r.id, scope: r.scope, status: r.status, pinned: !!r.pinned,
         uses: r.uses || 0, lastUsedAt: r.last_used_at ? shortTime(r.last_used_at) : null,
@@ -1385,11 +1386,78 @@ export function apply(ctx, config) {
       res.end(JSON.stringify(payload));
     };
 
+    // POST /memory-panel/pref —— 偏好审核写入口。
+    // 宿主 WebRoute.handler 是 (req,res,peer)，handler 自己拥有完整响应生命周期，
+    // 所以 POST body 在这里自己读；auth 不传即默认 required，沿用宿主登录态。
+    const PREF_ACTIONS = new Set(["list", "add", "confirm", "reject", "edit", "scope", "pin", "delete", "on", "mute"]);
+    const PREF_BODY_LIMIT = 64 * 1024;
+
+    // 超限时不掐 socket：继续把请求体排空，再回明确的 413，客户端才拿得到错误而不是连接重置。
+    const readJsonBody = (req) => new Promise((resolve, reject) => {
+      let size = 0;
+      let tooLarge = false;
+      const chunks = [];
+      req.on("data", (c) => {
+        size += c.length;
+        if (size > PREF_BODY_LIMIT) { tooLarge = true; chunks.length = 0; return; }
+        if (!tooLarge) chunks.push(c);
+      });
+      req.on("end", () => {
+        if (tooLarge) return resolve({ __tooLarge: true });
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (!raw) return resolve({});
+        try { resolve(JSON.parse(raw)); }
+        catch { reject(new Error("请求体不是合法 JSON")); }
+      });
+      req.on("error", reject);
+    });
+
+    const sendPref = async (req, res) => {
+      const reply = (code, payload) => {
+        res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.method !== "POST") return reply(405, { ok: false, error: "这个入口只接受 POST" });
+
+      let body;
+      try { body = await readJsonBody(req); }
+      catch (e) { return reply(400, { ok: false, error: String(e?.message || e) }); }
+      if (body && body.__tooLarge) return reply(413, { ok: false, error: "请求体超过 64 KB" });
+
+      const action = String(body?.action || "");
+      if (!PREF_ACTIONS.has(action)) {
+        return reply(400, { ok: false, error: "action 必须是 " + [...PREF_ACTIONS].join(" / ") });
+      }
+      const needId = ["confirm", "reject", "edit", "scope", "pin", "delete"].includes(action);
+      const id = Number(body?.id);
+      if (needId && (!Number.isInteger(id) || id <= 0)) {
+        return reply(400, { ok: false, error: "这条动作需要正整数 id" });
+      }
+
+      let out;
+      try {
+        switch (action) {
+          case "list": out = doPrefList(!!body?.pendingOnly); break;
+          case "add": out = doPrefAdd(body?.text, body?.scope, body?.sessionId || lastSessionId || null, body?.workspaceId || null); break;
+          case "confirm": out = doPrefConfirm(id); break;
+          case "reject": out = doPrefReject(id); break;
+          case "edit": out = doPrefEdit(id, body?.text); break;
+          case "scope": out = doPrefScope(id, String(body?.scope || "")); break;
+          case "pin": out = doPrefPin(id, body?.pin !== false); break;
+          case "delete": out = doPrefDelete(id); break;
+          case "on": out = doPrefOn(body?.enabled !== false); break;
+          case "mute": out = doPrefMute(); break;
+        }
+      } catch (e) { out = { ok: false, error: humanizeError(e, "偏好操作") }; }
+      return reply(out?.ok === false ? 400 : 200, out);
+    };
+
     const defs = [
       { kind: "exact", path: "/memory-panel", handler: sendHtml },
       { kind: "exact", path: "/memory-panel/", handler: sendHtml },
       { kind: "exact", path: "/memory-panel/status", handler: sendStatus },
       { kind: "exact", path: "/memory-panel/view", handler: sendView },
+      { kind: "exact", path: "/memory-panel/pref", handler: sendPref },
     ];
 
     const disposers = [];
@@ -1411,7 +1479,7 @@ export function apply(ctx, config) {
   const tool = {
     name: "memory_keeper",
     description:
-      "记忆管家（dsh-memorykeeper v0.6.2）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录、长期偏好（候选需人工确认，自动召回默认关闭）；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么 / 记住我的偏好」时用。",
+      "记忆管家（dsh-memorykeeper v0.7.0）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录、长期偏好（候选需人工确认，自动召回默认关闭）；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么 / 记住我的偏好」时用。",
     parameters: {
       action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log", "export", "check", "guide", "core-add", "core-list", "core-remove", "core-update", "core-delete", "summary-list", "summary-add", "summary-edit", "summary-delete", "memoir-append", "memoir-draft", "memoir-read", "wake", "backfill", "pref-list", "pref-add", "pref-confirm", "pref-reject", "pref-edit", "pref-scope", "pref-pin", "pref-delete", "pref-on", "pref-mute"], required: true, description: "要做的动作" },
       query: { type: "string", description: "search 用：要搜的话题/关键词" },

@@ -192,6 +192,101 @@ window.__ModuleLoader__.load({
         body);
     }
 
+    function PrefView() {
+      const [data, setData] = useState(null);
+      const [err, setErr] = useState('');
+      const [busy, setBusy] = useState('');
+      const [draft, setDraft] = useState('');
+      const [scope, setScope] = useState('workspace');
+
+      const callPref = useCallback(async (payload) => {
+        const r = await fetch('/memory-panel/pref', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const j = await r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
+        if (!j.ok) throw new Error(j.error || ('HTTP ' + r.status));
+        return j;
+      }, []);
+
+      const load = useCallback(async () => {
+        try { setData(await callPref({ action: 'list' })); setErr(''); }
+        catch (e) { setErr(String((e && e.message) || e)); }
+      }, [callPref]);
+
+      useEffect(() => { load(); }, [load]);
+
+      const run = useCallback(async (payload) => {
+        setBusy(payload.action + ':' + (payload.id == null ? '' : payload.id));
+        setErr('');
+        try { await callPref(payload); await load(); }
+        catch (e) { setErr(String((e && e.message) || e)); }
+        finally { setBusy(''); }
+      }, [callPref, load]);
+
+      const items = data ? (data.items || []) : [];
+      const pending = items.filter((x) => x.status === 'pending_review');
+      const active = items.filter((x) => x.status === 'active');
+      const enabled = data ? !!data.enabled : false;
+      const btn = (danger) => ({ border: '1px solid ' + (danger ? 'rgba(220,38,38,.45)' : LINE), background: 'transparent', color: danger ? '#b91c1c' : TXT, padding: '3px 9px', borderRadius: 7, cursor: 'pointer', fontSize: 11.5, opacity: busy ? 0.6 : 1 });
+      const field = { padding: '6px 10px', border: '1px solid ' + LINE, borderRadius: 8, fontSize: 12.5, background: 'transparent', color: TXT };
+
+      const renderRow = (it) => h('article', { key: it.id, style: { padding: '10px 0', borderBottom: '1px dashed ' + LINE } },
+        h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11.5, color: SUB, marginBottom: 5, alignItems: 'center' } },
+          h('span', null, '#' + it.id),
+          h('span', null, it.scope === 'global' ? '全局' : it.scope === 'workspace' ? '工作区' : '本会话'),
+          h('span', { style: { color: it.status === 'active' ? '#15803d' : AMBER } }, it.status === 'active' ? '已生效' : '待确认'),
+          it.pinned ? h('span', null, '置顶') : null,
+          h('span', null, '用过 ' + num(it.uses) + ' 次' + (it.lastUsedAt ? ' · 最近 ' + it.lastUsedAt : ''))),
+        h('div', { style: { fontSize: 13.5, lineHeight: 1.8, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, it.text),
+        h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 7 } },
+          it.status === 'pending_review' ? h('button', { onClick: () => run({ action: 'confirm', id: it.id }), style: btn(false) }, '确认') : null,
+          it.status === 'pending_review' ? h('button', {
+            onClick: () => { if (window.confirm('驳回后这条候选会直接被删除，不能恢复。确定？')) run({ action: 'reject', id: it.id }); },
+            style: btn(true),
+          }, '驳回') : null,
+          h('button', {
+            onClick: () => { const t = window.prompt('改这条偏好的正文', it.text); if (t && t.trim()) run({ action: 'edit', id: it.id, text: t.trim() }); },
+            style: btn(false),
+          }, '编辑'),
+          h('button', {
+            onClick: () => { const s = window.prompt('范围：global / workspace / session', it.scope); if (s && ['global', 'workspace', 'session'].includes(s.trim())) run({ action: 'scope', id: it.id, scope: s.trim() }); },
+            style: btn(false),
+          }, '改范围'),
+          h('button', { onClick: () => run({ action: 'pin', id: it.id, pin: !it.pinned }), style: btn(false) }, it.pinned ? '取消置顶' : '置顶'),
+          h('button', {
+            onClick: () => { if (window.confirm('硬删这条偏好，删了不能恢复。确定？')) run({ action: 'delete', id: it.id }); },
+            style: btn(true),
+          }, '删除')));
+
+      return h(Card, { title: '长期偏好', icon: 'core', main: true, accent: BLUE },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10, marginBottom: 10, flexWrap: 'wrap' } },
+          h('div', { style: { fontSize: 12, color: SUB } },
+            '候选 ' + num(pending.length) + ' 条 · 已生效 ' + num(active.length) + ' 条 · 自动召回' + (enabled ? '已打开' : '关闭中')),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            h('button', { onClick: () => run({ action: 'on', enabled: !enabled }), style: btn(false) }, enabled ? '关闭自动召回' : '打开自动召回'),
+            h('button', { onClick: () => run({ action: 'mute' }), style: btn(false) }, '这轮先别用'),
+            h('button', { onClick: load, style: btn(false) }, '重新读取'))),
+        err ? h('div', { style: { fontSize: 12.5, color: '#b91c1c', marginBottom: 8 } }, '出错：' + err) : null,
+        h('div', { style: { display: 'flex', gap: 6, marginBottom: 10, flexWrap: 'wrap' } },
+          h('input', {
+            value: draft, onChange: (e) => setDraft(e.target.value), placeholder: '手动加一条偏好，例如：以后别加注释',
+            style: Object.assign({ flex: '1 1 220px', minWidth: 160 }, field),
+          }),
+          h('select', { value: scope, onChange: (e) => setScope(e.target.value), style: field },
+            h('option', { value: 'workspace' }, '工作区'),
+            h('option', { value: 'global' }, '全局'),
+            h('option', { value: 'session' }, '本会话')),
+          h('button', {
+            onClick: () => { const t = draft.trim(); if (t) { run({ action: 'add', text: t, scope }); setDraft(''); } },
+            style: btn(false),
+          }, '加候选')),
+        !data ? h(Empty, null, '读取中…') : (items.length ? items.map(renderRow) : h(Empty, null, '还没有偏好条目。')),
+        h('div', { style: { fontSize: 11.5, color: SUB, marginTop: 10, lineHeight: 1.8 } },
+          '候选不会进提示词，确认后才生效。自动召回默认关闭，打开后只注入已确认条目，单轮上限 12 条 / 约 900 字。'));
+    }
+
     function MemoryPanel() {
       const [d, setD] = useState(null);
       const [err, setErr] = useState('');
@@ -243,7 +338,9 @@ window.__ModuleLoader__.load({
             h('button', { onClick: () => setView('overview'), style: tabStyle(view === 'overview') }, '总览'),
             h('button', { onClick: () => setView('core'), style: tabStyle(view === 'core') }, '核心记忆 ' + num(d.cores)),
             h('button', { onClick: () => setView('summaries'), style: tabStyle(view === 'summaries') }, '压缩摘要 ' + num(d.summaries)),
-            h('button', { onClick: () => setView('memoir'), style: tabStyle(view === 'memoir') }, '回忆录')),
+            h('button', { onClick: () => setView('memoir'), style: tabStyle(view === 'memoir') }, '回忆录'),
+            h('button', { onClick: () => setView('prefs'), style: tabStyle(view === 'prefs') },
+              '长期偏好 ' + num(d.prefs && d.prefs.active) + ((d.prefs && d.prefs.pending) ? ' · 待确认 ' + num(d.prefs.pending) : ''))),
 
           h('div', { className: 'mk-grid', style: { display: view === 'overview' ? 'grid' : 'none', gridTemplateColumns: 'repeat(12,minmax(0,1fr))', gap: 14, alignItems: 'stretch' } },
 
@@ -300,9 +397,9 @@ window.__ModuleLoader__.load({
               h(KV, { k: '今日命中', v: num(t.todayHits) + ' 次' }),
               h(KV, { k: '屏蔽条数', v: d.blocked ? (num(d.blocked) + ' 条') : '0 条，无屏蔽' }))),
 
-          view !== 'overview' ? h(MemoryListView, { kind: view }) : null,
+          view === 'prefs' ? h(PrefView, null) : (view !== 'overview' ? h(MemoryListView, { kind: view }) : null),
 
-          h('div', { style: { marginTop: 14, textAlign: 'center', fontSize: 12, color: SUB, lineHeight: 1.8 } }, '只读面板 · 不自动注入 · 不自动切会话 · 不自动归档 · 导出走 memory_keeper export（JSONL）')));
+          h('div', { style: { marginTop: 14, textAlign: 'center', fontSize: 12, color: SUB, lineHeight: 1.8 } }, '面板可读写 · 偏好默认不注入 · 不自动切会话 · 不自动归档 · 导出走 memory_keeper export（JSONL）')));
     }
 
     function MemoryIcon(props) {
