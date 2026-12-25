@@ -1,4 +1,4 @@
-// dsh-memorykeeper v0.2 —— 「记忆管家」（2026-12-24）
+// dsh-memorykeeper v0.6 —— 「记忆管家」（2026-12-25）
 // 原则：原文归 DSH（session log 只追加，不复制、不改写）；本插件只做一个本地 sidecar 库：
 //   - FTS5/BM25 词面索引（引用 sessionId + seq，excerpt 用于显示）
 //   - 手动命令：status / sync / search / bring / block / snapshot / rollback / log / export / check
@@ -12,10 +12,10 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
-export const inject = ["tools", "tokenMeter"];
+export const inject = ["tools", "tokenMeter", "systemPrompt"];
 
-const SCHEMA_VERSION = 3;
-const VERSION = "0.4.0";
+const SCHEMA_VERSION = 5;
+const VERSION = "0.6.0";
 const STOP = new Set((
   "什么 怎么 一个 我们 你们 他们 不是 就是 这个 那个 没有 你还 记得 知道 可以 还是 现在 今天 " +
   "时候 已经 自己 觉得 因为 所以 但是 如果 然后 这样 那样 一直 有点 真的 一下 还有 说的 不了 了吗 " +
@@ -110,25 +110,45 @@ export function apply(ctx, config) {
   fs.mkdirSync(SNAP_DIR, { recursive: true });
   fs.mkdirSync(EXPORT_DIR, { recursive: true });
 
-  // v3 迁移前先拍一份快照；mem_fts / audit 的老数据原样不动，只加新表
+  // 迁移前先拍快照，并把这份快照登记进 snapshots 表——否则 doRollback 查表时找不到它。
+  // 快照失败一律抛出，不往下走：宁可这次打不开，也不要带着未备份的库升级。
   let migrationChecked = false;
   function snapshotBeforeMigration() {
     if (migrationChecked) return;
-    migrationChecked = true;
+    if (!fs.existsSync(DB_PATH)) { migrationChecked = true; return; }
+
+    let prev = 0;
+    const probe = new DatabaseSync(DB_PATH);
     try {
-      if (!fs.existsSync(DB_PATH)) return;
-      const probe = new DatabaseSync(DB_PATH);
-      let prev = 0;
-      try { prev = Number(probe.prepare("SELECT v FROM meta WHERE k='schemaVersion'").get()?.v || 0); } catch {}
-      probe.close();
-      if (prev > 0 && prev < SCHEMA_VERSION) {
-        const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-        const file = path.join(SNAP_DIR, `pre-v${SCHEMA_VERSION}-${stamp}.db`);
-        const snap = new DatabaseSync(DB_PATH);
-        try { snap.prepare("VACUUM INTO ?").run(file); } catch {}
-        snap.close();
+      const hasMeta = probe.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
+      if (hasMeta) {
+        const row = probe.prepare("SELECT v FROM meta WHERE k='schemaVersion'").get();
+        prev = row ? Number(row.v) || 0 : 0;
       }
-    } catch {}
+    } finally {
+      try { probe.close(); } catch {}
+    }
+
+    if (!(prev > 0 && prev < SCHEMA_VERSION)) { migrationChecked = true; return; }
+
+    const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+    const name = `pre-v${SCHEMA_VERSION}-${stamp}.db`;
+    const file = path.join(SNAP_DIR, name);
+    const snap = new DatabaseSync(DB_PATH);
+    let rowId = null;
+    try {
+      snap.exec("CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, at INTEGER, note TEXT)");
+      rowId = Number(snap.prepare("INSERT INTO snapshots(name,at,note) VALUES(?,?,?)")
+        .run(name, Date.now(), `auto before schema v${SCHEMA_VERSION}`).lastInsertRowid);
+      snap.prepare("VACUUM INTO ?").run(file);   // 失败就让它抛，不 catch
+    } catch (e) {
+      try { if (rowId !== null) snap.prepare("DELETE FROM snapshots WHERE id=?").run(rowId); } catch {}
+      try { fs.rmSync(file, { force: true }); } catch {}
+      throw new Error("迁移前的快照没打成，已中止升级（原库未动）：" + String(e?.message || e));
+    } finally {
+      try { snap.close(); } catch {}
+    }
+    migrationChecked = true;
   }
 
   // 面板是 HTTP 页面，打开时没有 exec.agent 上下文。
@@ -139,11 +159,12 @@ export function apply(ctx, config) {
   // 路由注册结果，供 check 动作汇报（拿不到 webServer 时不静默失败）
   const routeState = { ok: false, reason: "尚未注册", routes: [], errors: [] };
 
-  let db = null;
+  let dbModule = null;
   function getDb() {
-    if (db) return db;
+    if (dbModule) return dbModule;
     snapshotBeforeMigration();
-    db = new DatabaseSync(DB_PATH);
+    const conn = new DatabaseSync(DB_PATH);
+    const db = conn;   // 迁移期间先用局部名，全部成功后才落到模块级 dbModule
     db.exec(`CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
       CREATE TABLE IF NOT EXISTS sessions(session_id TEXT PRIMARY KEY, last_seq INTEGER DEFAULT -1, indexed INTEGER DEFAULT 0, updated_at INTEGER);
       CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, op TEXT, detail TEXT);
@@ -166,11 +187,26 @@ export function apply(ctx, config) {
       CREATE TABLE IF NOT EXISTS summaries(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       session_id TEXT, seq INTEGER, compaction_id TEXT UNIQUE, at INTEGER,
-      text TEXT, shadowed_seqs TEXT, shadowed_token_count INTEGER, usage TEXT, created_at INTEGER);
+      text TEXT, shadowed_seqs TEXT, shadowed_token_count INTEGER, usage TEXT, created_at INTEGER,
+      edited_text TEXT);
+      CREATE TABLE IF NOT EXISTS prefs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope TEXT NOT NULL, session_id TEXT, workspace_id TEXT,
+      text TEXT NOT NULL, source TEXT, origin TEXT, at INTEGER,
+      status TEXT NOT NULL DEFAULT 'pending_review',
+      pinned INTEGER NOT NULL DEFAULT 0,
+      uses INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_prefs_unique
+      ON prefs(scope, IFNULL(session_id,''), IFNULL(workspace_id,''), text);
       CREATE VIRTUAL TABLE IF NOT EXISTS summaries_fts USING fts5(tokens, summary_id UNINDEXED, tokenize='unicode61');`);
+    // v4：summaries 的 edited_text 覆盖层——编辑摘要只写覆盖层，原始 text 一字不动。
+    // 新库建表时就带这一列（与 README 一致）；老库这里补 ALTER，补不上就抛，绝不带着半套结构写版本号。
+    const cols = db.prepare("PRAGMA table_info(summaries)").all().map((x) => x.name);
+    if (!cols.includes("edited_text")) db.exec("ALTER TABLE summaries ADD COLUMN edited_text TEXT");
     db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('schemaVersion',?)").run(String(SCHEMA_VERSION));
     db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('appVersion',?)").run(VERSION);
-    return db;
+    dbModule = conn;
+    return dbModule;
   }
   function audit(op, detail) {
     try {
@@ -314,6 +350,13 @@ export function apply(ctx, config) {
     if (sessionId) { try { cur = c.prepare("SELECT * FROM sessions WHERE session_id=?").get(sessionId) || null; } catch {} }
     const summaries = Number(c.prepare("SELECT count(*) AS n FROM summaries").get().n);
     const cores = Number(c.prepare("SELECT count(*) AS n FROM core WHERE pinned=1").get().n);
+    const prefInfo = { enabled: prefState.enabled, active: 0, pending: 0 };
+    try {
+      for (const r of c.prepare("SELECT status, count(*) AS n FROM prefs GROUP BY status").all()) {
+        if (r.status === "active") prefInfo.active = Number(r.n);
+        if (r.status === "pending_review") prefInfo.pending = Number(r.n);
+      }
+    } catch {}
     return {
       ok: true, version: VERSION, schemaVersion: SCHEMA_VERSION, db: DB_PATH,
       indexed, sessions, blocked, snapshots: snaps, summaries, cores,
@@ -324,6 +367,8 @@ export function apply(ctx, config) {
       health: getHealth(c),
       pressure: doPressure(session),
       summaryListener: listeners.ok ? "已挂上 compaction/summary" : listeners.reason,
+      prefs: prefInfo,
+      promptSection: promptState.ok ? "已挂上 systemPrompt.section（order 3300）" : promptState.reason,
     };
   }
 
@@ -456,7 +501,16 @@ export function apply(ctx, config) {
           const t = String(ev?.type || "");
           const sid = session?.id || session?.sessionId || lastSessionId || null;
           if (t === "compaction/summary") { doArchiveSummary(ev, sid); return; }
-          if (t === "user/message" || t === "assistant/message") scheduleAutoSync(sid);
+          if (t === "user/message") {
+            try {
+              const d = ev?.data || {};
+              const txt = textOfBlocks(d.content ?? d.message?.content ?? d.message ?? ev?.text);
+              capturePrefs(txt, sid, ev?.workspaceId || d.workspaceId || null);
+            } catch {}
+            scheduleAutoSync(sid);
+            return;
+          }
+          if (t === "assistant/message") scheduleAutoSync(sid);
         } catch {}
       }));
       listeners.ok = true;
@@ -526,11 +580,44 @@ export function apply(ctx, config) {
     return { ok: true, id: Number(id), note: "已取消 pin，正文还在库里" };
   }
 
+  function doCoreUpdate(id, text, tags) {
+    const t = String(text || "").trim();
+    if (!t) return { ok: false, error: "核心记忆正文是空的" };
+    const c = getDb();
+    const r = c.prepare("SELECT id FROM core WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条核心记忆: " + id };
+    c.exec("BEGIN");
+    try {
+      c.prepare("UPDATE core SET text=?, tags=COALESCE(?, tags), updated_at=? WHERE id=?")
+        .run(t.slice(0, 4000), tags ? String(tags).slice(0, 200) : null, Date.now(), Number(id));
+      c.prepare("DELETE FROM core_fts WHERE core_id=?").run(Number(id));
+      const toks = tokenize(t).join(" ");
+      if (toks) c.prepare("INSERT INTO core_fts(tokens, core_id) VALUES(?,?)").run(toks, Number(id));
+      c.exec("COMMIT");
+    } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
+    audit("core-update", { id: Number(id), chars: t.length });
+    return { ok: true, id: Number(id), chars: t.length };
+  }
+
+  function doCoreDelete(id) {
+    const c = getDb();
+    const r = c.prepare("SELECT id FROM core WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条核心记忆: " + id };
+    c.exec("BEGIN");
+    try {
+      c.prepare("DELETE FROM core_fts WHERE core_id=?").run(Number(id));
+      c.prepare("DELETE FROM core WHERE id=?").run(Number(id));
+      c.exec("COMMIT");
+    } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
+    audit("core-delete", { id: Number(id), hard: true });
+    return { ok: true, id: Number(id), note: "已硬删核心记忆及其 core_fts 索引；mem_fts 原文不受影响" };
+  }
+
   function doSummaryList(sessionId, k) {
     const c = getDb();
     const rows = sessionId
-      ? c.prepare("SELECT id,at,seq,session_id,text,shadowed_token_count FROM summaries WHERE session_id=? ORDER BY at DESC LIMIT ?").all(sessionId, Math.max(1, Math.min(50, Number(k) || 10)))
-      : c.prepare("SELECT id,at,seq,session_id,text,shadowed_token_count FROM summaries ORDER BY at DESC LIMIT ?").all(Math.max(1, Math.min(50, Number(k) || 10)));
+      ? c.prepare("SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text,shadowed_token_count FROM summaries WHERE session_id=? ORDER BY at DESC LIMIT ?").all(sessionId, Math.max(1, Math.min(50, Number(k) || 10)))
+      : c.prepare("SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text,shadowed_token_count FROM summaries ORDER BY at DESC LIMIT ?").all(Math.max(1, Math.min(50, Number(k) || 10)));
     return {
       ok: true, count: rows.length,
       items: rows.map((r) => ({
@@ -540,6 +627,38 @@ export function apply(ctx, config) {
         text: String(r.text || "").slice(0, 300),
       })),
     };
+  }
+
+  function doSummaryEdit(id, text) {
+    const t = String(text || "").trim();
+    if (!t) return { ok: false, error: "摘要正文是空的" };
+    const c = getDb();
+    const r = c.prepare("SELECT id FROM summaries WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条摘要: " + id };
+    c.exec("BEGIN");
+    try {
+      c.prepare("UPDATE summaries SET edited_text=? WHERE id=?").run(t.slice(0, 20000), Number(id));
+      c.prepare("DELETE FROM summaries_fts WHERE summary_id=?").run(Number(id));
+      const toks = tokenize(t).join(" ");
+      if (toks) c.prepare("INSERT INTO summaries_fts(tokens, summary_id) VALUES(?,?)").run(toks, Number(id));
+      c.exec("COMMIT");
+    } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
+    audit("summary-edit", { id: Number(id), chars: t.length, overlay: true });
+    return { ok: true, id: Number(id), chars: t.length, note: "编辑版走 edited_text 覆盖层，原始 summaries.text 未改动" };
+  }
+
+  function doSummaryDelete(id) {
+    const c = getDb();
+    const r = c.prepare("SELECT id FROM summaries WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条摘要: " + id };
+    c.exec("BEGIN");
+    try {
+      c.prepare("DELETE FROM summaries_fts WHERE summary_id=?").run(Number(id));
+      c.prepare("DELETE FROM summaries WHERE id=?").run(Number(id));
+      c.exec("COMMIT");
+    } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
+    audit("summary-delete", { id: Number(id), hard: true });
+    return { ok: true, id: Number(id), note: "已硬删摘要及其 summaries_fts 索引" };
   }
 
   // ---- v0.3 ③：回忆录 memoir.md ----
@@ -593,7 +712,7 @@ export function apply(ctx, config) {
   function doMemoirDraft(k) {
     const c = getDb();
     const cores = c.prepare("SELECT id,at,text,tags FROM core WHERE pinned=1 ORDER BY at DESC LIMIT ?").all(Math.max(1, Math.min(20, Number(k) || 8)));
-    const sums = c.prepare("SELECT id,at,seq,session_id,text FROM summaries ORDER BY at DESC LIMIT ?").all(Math.max(1, Math.min(10, Number(k) || 5)));
+    const sums = c.prepare("SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text FROM summaries ORDER BY at DESC LIMIT ?").all(Math.max(1, Math.min(10, Number(k) || 5)));
     if (!cores.length && !sums.length) {
       return { ok: false, error: "没有核心记忆也没有压缩摘要，起草不了。先 core-add 或等 DSH 压缩一次。" };
     }
@@ -640,7 +759,7 @@ export function apply(ctx, config) {
   }
 
   function doSummaryView() {
-    const rows = getDb().prepare("SELECT id,at,session_id,seq,text,shadowed_token_count FROM summaries ORDER BY at DESC LIMIT 50").all();
+    const rows = getDb().prepare("SELECT id,at,session_id,seq,COALESCE(edited_text, text) AS text,shadowed_token_count FROM summaries ORDER BY at DESC LIMIT 50").all();
     return {
       ok: true, count: rows.length,
       items: rows.map((r) => ({
@@ -677,10 +796,286 @@ export function apply(ctx, config) {
     }
   }
 
+  // ---------------- 偏好记忆（v0.6） ----------------
+  // 只从用户消息原话里采；代码块 / 行内代码 / 引用行 / 标签先剥掉再判；
+  // 只认显式句式；一律 pending_review，人工确认才 active；不编置信度。
+  const PREF_PATTERNS = [
+    /(以后|今后|下次|往后|之后)(都|请|就)?(别|不要|不用|无需)/,
+    /(以后|今后|下次|往后|之后)(都|请|就)?(要|记得|用|先)/,
+    /我(习惯|喜欢|偏好|一般|通常)/,
+    /默认(用|走|按|给)/,
+    /(统一|一律)(用|按|走)/,
+  ];
+  const PREF_NOISE_LINE = /^\s*(>|\|\s*[-:]|```|#{1,6}\s)/;
+
+  function stripForPref(raw) {
+    let s = String(raw || "");
+    s = s.replace(/```[\s\S]*?```/g, " ");
+    // 成对标签连内容整块剥掉：<system-reminder>…</system-reminder> 里的句子不算用户原话
+    s = s.replace(/<([A-Za-z][\w:-]{0,60})[^>]{0,80}>[\s\S]*?<\/\1\s*>/g, " ");
+    s = s.replace(/<[^>]{1,80}>/g, " ");
+    s = s.replace(/`[^`\n]*`/g, " ");
+    s = s.split(/\r?\n/).filter((ln) => !PREF_NOISE_LINE.test(ln)).join("\n");
+    return s.replace(/\s+/g, " ").trim();
+  }
+
+  function extractPrefs(rawText) {
+    const s = stripForPref(rawText);
+    if (!s || s.length < 6) return [];
+    const parts = s.split(/(?<=[。！？!?；;])/).map((x) => x.trim()).filter(Boolean);
+    const out = [];
+    for (const p of parts) {
+      if (p.length < 6 || p.length > 160) continue;
+      if (!PREF_PATTERNS.some((re) => re.test(p))) continue;
+      if (/^[\s\S]*?(吗|呢|\?)\s*$/.test(p) && !/(以后|下次|我习惯|默认)/.test(p)) continue;
+      out.push(p);
+      if (out.length >= 3) break;
+    }
+    return out;
+  }
+
+  function prefScopeOf(sessionId, workspaceId) {
+    if (workspaceId) return { scope: "workspace", session_id: null, workspace_id: workspaceId };
+    if (sessionId) return { scope: "session", session_id: sessionId, workspace_id: null };
+    return { scope: "global", session_id: null, workspace_id: null };
+  }
+
+  // 命中密钥 / 口令 / 手机号 / 身份证的候选整条丢弃，不落库
+  const PREF_SENSITIVE = [
+    /sk-[A-Za-z0-9_-]{8,}/,
+    /Bearer\s+[A-Za-z0-9._-]{10,}/,
+    /(password|passwd|pwd|密码|口令|密钥|secret|token|api[_-]?key)/i,
+    /\b1[3-9]\d{9}\b/,
+    /\b\d{17}[\dXx]\b/,
+    /\d{8,}/,
+    /AKIA[0-9A-Z]{12,}/,
+    /ghp_[A-Za-z0-9]{20,}/,
+    /xox[bap]-[A-Za-z0-9-]{10,}/,
+  ];
+
+  function capturePrefs(rawText, sessionId, workspaceId) {
+    const found = extractPrefs(rawText).filter((t) => !PREF_SENSITIVE.some((re) => re.test(t)));
+    if (!found.length) return 0;
+    const c = getDb();
+    const sc = prefScopeOf(sessionId, workspaceId);
+    let added = 0;
+    for (const text of found) {
+      const dup = c.prepare("SELECT id FROM prefs WHERE text=? AND scope=? AND IFNULL(session_id,'')=IFNULL(?,'') AND IFNULL(workspace_id,'')=IFNULL(?,'')")
+        .get(text, sc.scope, sc.session_id, sc.workspace_id);
+      if (dup) continue;
+      c.prepare("INSERT INTO prefs(scope,session_id,workspace_id,text,source,origin,at,status) VALUES(?,?,?,?,?,?,?, 'pending_review')")
+        .run(sc.scope, sc.session_id, sc.workspace_id, text, "rule", "user-message", Date.now());
+      added++;
+    }
+    if (added) audit("pref-capture", { added, scope: sc.scope });
+    return added;
+  }
+
+  const PREF_MAX_ITEMS = 12;
+  const PREF_MAX_CHARS = 900;
+
+  function activePrefs(sessionId, workspaceId) {
+    const c = getDb();
+    const rows = c.prepare(`SELECT id,scope,session_id,workspace_id,text,pinned,uses,last_used_at FROM prefs
+      WHERE status='active' AND (
+        scope='global'
+        OR (scope='workspace' AND IFNULL(workspace_id,'')=IFNULL(?,''))
+        OR (scope='session' AND IFNULL(session_id,'')=IFNULL(?,''))
+      )
+      ORDER BY pinned DESC,
+        CASE scope WHEN 'session' THEN 0 WHEN 'workspace' THEN 1 ELSE 2 END,
+        IFNULL(last_used_at,0) DESC, at DESC`).all(workspaceId || null, sessionId || null);
+    const picked = [];
+    let chars = 0;
+    for (const r of rows) {
+      const t = String(r.text || "").slice(0, 120);
+      if (picked.length >= PREF_MAX_ITEMS) break;
+      if (chars + t.length > PREF_MAX_CHARS) break;
+      picked.push(r);
+      chars += t.length;
+    }
+    return picked;
+  }
+
+  function renderPrefs(rows) {
+    if (!rows.length) return "";
+    const lines = rows.map((r) => "- " + String(r.text || "").slice(0, 120));
+    return "【已确认的长期偏好】\n" + lines.join("\n") +
+      "\n以上偏好仅在本轮指令没有覆盖时参考；与本轮用户指令冲突时，一律以本轮为准。";
+  }
+
+  // 注入闸门：默认关闭，pref-on 打开；pref-mute 只静音下一轮
+  const prefState = { enabled: false, muteOnce: false, lastVersion: 0, version: 0 };
+  const promptState = { ok: false, reason: "尚未注册" };
+
+  function bumpPrefVersion() { prefState.version++; prefState.lastVersion = 0; }
+
+  function doPrefList(onlyPending) {
+    const rows = getDb().prepare(`SELECT id,scope,session_id,workspace_id,text,status,pinned,uses,last_used_at,at
+      FROM prefs ${onlyPending ? "WHERE status='pending_review'" : ""} ORDER BY status, pinned DESC, at DESC LIMIT 50`).all();
+    return {
+      ok: true, count: rows.length, enabled: prefState.enabled,
+      items: rows.map((r) => ({
+        id: r.id, scope: r.scope, status: r.status, pinned: !!r.pinned,
+        uses: r.uses || 0, lastUsedAt: r.last_used_at ? shortTime(r.last_used_at) : null,
+        text: String(r.text || "").slice(0, 200),
+      })),
+      note: onlyPending ? "以下是待确认的候选偏好，确认后才生效" : "只有 active 的条目会被注入",
+    };
+  }
+
+  function doPrefAdd(text, scope, sessionId, workspaceId) {
+    const t = String(text || "").trim();
+    if (!t) return { ok: false, error: "偏好正文是空的" };
+    if (PREF_SENSITIVE.some((re) => re.test(t))) return { ok: false, error: "这条里有密钥或隐私信息，不落库" };
+    const sc = ["global", "workspace", "session"].includes(scope) ? scope
+      : (workspaceId ? "workspace" : (sessionId ? "session" : "global"));
+    const c = getDb();
+    try {
+      const info = c.prepare("INSERT INTO prefs(scope,session_id,workspace_id,text,source,origin,at,status) VALUES(?,?,?,?,?,?,?, 'pending_review')")
+        .run(sc, sc === "session" ? sessionId : null, sc === "workspace" ? workspaceId : null,
+             t.slice(0, 400), "manual", "user-explicit", Date.now());
+      audit("pref-add", { id: Number(info.lastInsertRowid), scope: sc });
+      return { ok: true, id: Number(info.lastInsertRowid), scope: sc, status: "pending_review", note: "先存为候选，pref-confirm 后才生效" };
+    } catch (e) {
+      if (/UNIQUE/i.test(String(e?.message || e))) return { ok: false, error: "这条偏好已经存过了" };
+      throw e;
+    }
+  }
+
+  function doPrefConfirm(id) {
+    const c = getDb();
+    const r = c.prepare("SELECT id FROM prefs WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条偏好: " + id };
+    c.prepare("UPDATE prefs SET status='active' WHERE id=?").run(Number(id));
+    bumpPrefVersion();
+    audit("pref-confirm", { id: Number(id) });
+    return { ok: true, id: Number(id), status: "active", note: "已生效；自动召回开着时本轮会再补一次注入" };
+  }
+
+  function doPrefReject(id) {
+    const c = getDb();
+    const r = c.prepare("SELECT id FROM prefs WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条偏好: " + id };
+    c.prepare("DELETE FROM prefs WHERE id=?").run(Number(id));
+    bumpPrefVersion();
+    audit("pref-reject", { id: Number(id) });
+    return { ok: true, id: Number(id), note: "候选已丢弃" };
+  }
+
+  function doPrefEdit(id, text) {
+    const t = String(text || "").trim();
+    if (!t) return { ok: false, error: "偏好正文是空的" };
+    if (PREF_SENSITIVE.some((re) => re.test(t))) return { ok: false, error: "这条里有密钥或隐私信息，不落库" };
+    const c = getDb();
+    const r = c.prepare("SELECT id FROM prefs WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条偏好: " + id };
+    c.prepare("UPDATE prefs SET text=? WHERE id=?").run(t.slice(0, 400), Number(id));
+    bumpPrefVersion();
+    audit("pref-edit", { id: Number(id), chars: t.length });
+    return { ok: true, id: Number(id), chars: t.length };
+  }
+
+  function doPrefScope(id, scope) {
+    if (!["global", "workspace", "session"].includes(scope)) {
+      return { ok: false, error: "scope 只能是 global / workspace / session" };
+    }
+    const c = getDb();
+    const r = c.prepare("SELECT id,session_id,workspace_id FROM prefs WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条偏好: " + id };
+    c.prepare("UPDATE prefs SET scope=?, session_id=?, workspace_id=? WHERE id=?")
+      .run(scope,
+           scope === "session" ? (r.session_id || lastSessionId || "current") : null,
+           scope === "workspace" ? r.workspace_id : null,
+           Number(id));
+    bumpPrefVersion();
+    audit("pref-scope", { id: Number(id), scope });
+    return { ok: true, id: Number(id), scope };
+  }
+
+  function doPrefPin(id, pinned) {
+    const c = getDb();
+    const r = c.prepare("SELECT id FROM prefs WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条偏好: " + id };
+    c.prepare("UPDATE prefs SET pinned=? WHERE id=?").run(pinned ? 1 : 0, Number(id));
+    bumpPrefVersion();
+    audit("pref-pin", { id: Number(id), pinned: !!pinned });
+    return { ok: true, id: Number(id), pinned: !!pinned };
+  }
+
+  function doPrefDelete(id) {
+    const c = getDb();
+    const r = c.prepare("SELECT id FROM prefs WHERE id=?").get(Number(id));
+    if (!r) return { ok: false, error: "没有这条偏好: " + id };
+    c.prepare("DELETE FROM prefs WHERE id=?").run(Number(id));
+    bumpPrefVersion();
+    audit("pref-delete", { id: Number(id), hard: true });
+    return { ok: true, id: Number(id), note: "已硬删这条偏好" };
+  }
+
+  function doPrefOn(on) {
+    prefState.enabled = !!on;
+    prefState.muteOnce = false;
+    bumpPrefVersion();
+    audit("pref-on", { enabled: prefState.enabled });
+    return {
+      ok: true, enabled: prefState.enabled,
+      note: prefState.enabled ? "自动召回已打开：只注入 active 的偏好" : "自动召回已关闭",
+    };
+  }
+
+  function doPrefMute() {
+    prefState.muteOnce = true;
+    bumpPrefVersion();
+    audit("pref-mute", {});
+    return { ok: true, muted: true, note: "这一轮不注入偏好，下一轮自动恢复" };
+  }
+
+  // 受控自动召回：挂 systemPrompt.section，只在开关打开时补一节；不调 bring（bring 会写审计）
+  function registerPromptSection() {
+    try {
+      const prompt = typeof ctx.get === "function" ? ctx.get("systemPrompt") : null;
+      if (!prompt || typeof prompt.section !== "function") {
+        promptState.ok = false;
+        promptState.reason = "宿主没有 systemPrompt 服务，偏好不会自动带入；可用 pref-list 手动看";
+        return promptState;
+      }
+      ctx.effect(() => prompt.section({
+        name: "memorykeeper:prefs",
+        order: 3300,
+        interpolate: false,
+        text: (context) => {
+          if (!prefState.enabled) return "";
+          if (prefState.muteOnce) { prefState.muteOnce = false; return ""; }
+          try {
+            const agent = context?.agent ?? context?.scope ?? null;
+            const sid = agent?.id || lastSessionId || null;
+            const wsId = agent?.workspaceId || context?.workspaceId || null;
+            const rows = activePrefs(sid, wsId);
+            if (!rows.length) return "";
+            const stamp = prefState.version;
+            if (stamp !== 0 && prefState.lastVersion === stamp) return "";
+            prefState.lastVersion = stamp;
+            for (const r of rows) {
+              try { getDb().prepare("UPDATE prefs SET uses=uses+1, last_used_at=? WHERE id=?").run(Date.now(), r.id); } catch {}
+            }
+            return renderPrefs(rows);
+          } catch { return ""; }
+        },
+      }), "dsh-memorykeeper: 偏好注入");
+      promptState.ok = true;
+      promptState.reason = "ok";
+    } catch (e) {
+      promptState.ok = false;
+      promptState.reason = "注册提示词分节失败：" + String(e?.message || e);
+    }
+    return promptState;
+  }
+
   function doWake(agent) {
     const c = getDb();
     const cores = c.prepare("SELECT id,at,text,tags FROM core WHERE pinned=1 ORDER BY at DESC LIMIT 10").all();
-    const sums = c.prepare("SELECT id,at,seq,session_id,text FROM summaries ORDER BY at DESC LIMIT 3").all();
+    const sums = c.prepare("SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text FROM summaries ORDER BY at DESC LIMIT 3").all();
     const recent = c.prepare(`SELECT session_id, max(ts) AS lastTs, count(*) AS n FROM mem_fts GROUP BY session_id ORDER BY lastTs DESC LIMIT 5`).all();
     let memoir = [];
     try {
@@ -736,7 +1131,7 @@ export function apply(ctx, config) {
       throw new Error("回滚前的安全快照没打成，已中止回滚（原库未动）：" + String(e?.message || e));
     }
     try { c.close(); } catch {}
-    db = null;
+    dbModule = null;
     for (const ext of ["", "-wal", "-shm"]) { try { fs.rmSync(DB_PATH + ext, { force: true }); } catch {} }
     fs.copyFileSync(file, DB_PATH);
     const nc = getDb();
@@ -803,6 +1198,9 @@ export function apply(ctx, config) {
     // 压缩摘要监听没挂上同样要喊，否则摘要一条都进不来也没人知道
     info.summaryListener = listeners.ok ? "ok" : listeners.reason;
     if (!listeners.ok) problems.push("压缩摘要没在监听：" + listeners.reason);
+    // 偏好注入分节没挂上同样要喊，否则偏好一条都带不进提示词
+    info.promptSection = promptState.ok ? "ok" : promptState.reason;
+    if (!promptState.ok) problems.push("偏好注入分节没挂上：" + promptState.reason);
     const ok = problems.length === 0;
     audit("check", { ok, problems: problems.length });
     return {
@@ -917,14 +1315,14 @@ export function apply(ctx, config) {
   const tool = {
     name: "memory_keeper",
     description:
-      "记忆管家（dsh-memorykeeper v0.4）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动注入、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么」时用。",
+      "记忆管家（dsh-memorykeeper v0.6）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录、长期偏好（候选需人工确认，自动召回默认关闭）；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么 / 记住我的偏好」时用。",
     parameters: {
-      action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log", "export", "check", "guide", "core-add", "core-list", "core-remove", "summary-list", "summary-add", "memoir-append", "memoir-draft", "memoir-read", "wake"], required: true, description: "要做的动作" },
+      action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log", "export", "check", "guide", "core-add", "core-list", "core-remove", "core-update", "core-delete", "summary-list", "summary-add", "summary-edit", "summary-delete", "memoir-append", "memoir-draft", "memoir-read", "wake", "pref-list", "pref-add", "pref-confirm", "pref-reject", "pref-edit", "pref-scope", "pref-pin", "pref-delete", "pref-on", "pref-mute"], required: true, description: "要做的动作" },
       query: { type: "string", description: "search 用：要搜的话题/关键词" },
       limit: { type: "number", description: "search 默认 5 条；log / core-list / summary-list 默认 10 条" },
-      id: { type: "number", description: "bring / block / rollback / core-remove 用：记忆 id、快照 id 或核心记忆 id" },
+      id: { type: "number", description: "bring / block / rollback / core-remove / core-update / core-delete / summary-edit / summary-delete 用：记忆 id、快照 id 或核心记忆 id" },
       note: { type: "string", description: "block 备注 / snapshot 备注" },
-      text: { type: "string", description: "core-add / summary-add 用：正文；memoir-append 用：发生了什么" },
+      text: { type: "string", description: "core-add / core-update / summary-add / summary-edit 用：正文；memoir-append 用：发生了什么" },
       tags: { type: "string", description: "core-add 用：标签，逗号分隔" },
       state: { type: "string", description: "memoir-append 用：当时的状态（可空）" },
       felt: { type: "string", description: "memoir-append 用：当时怎么想（可空，由聪 / 梵补）" },
@@ -932,6 +1330,10 @@ export function apply(ctx, config) {
       pinned: { type: "boolean", description: "memoir-append 用：补完的条目再标 pinned（与 core 分开）" },
       dryRun: { type: "boolean", description: "sync 用：只看会收几条，不写库" },
       sessionId: { type: "string", description: "可选；不填用当前会话。export 不填则导出全部" },
+      scope: { type: "string", description: "pref-add / pref-scope 用：global / workspace / session" },
+      enabled: { type: "boolean", description: "pref-on 用：true 打开自动召回，false 关闭" },
+      pin: { type: "boolean", description: "pref-pin 用：true 置顶，false 取消置顶" },
+      workspaceId: { type: "string", description: "可选；偏好归属的工作区" },
     },
     output: {
       schema: { type: "object", additionalProperties: true },
@@ -960,13 +1362,27 @@ export function apply(ctx, config) {
           case "core-add": res = doCoreAdd(a.text, a.tags, sessionId); break;
           case "core-list": res = doCoreList(a.limit); break;
           case "core-remove": res = doCoreRemove(a.id); break;
+          case "core-update": res = doCoreUpdate(a.id, a.text, a.tags); break;
+          case "core-delete": res = doCoreDelete(a.id); break;
           case "summary-list": res = doSummaryList(a.sessionId || null, a.limit); break;
           case "summary-add": res = doArchiveSummary({ data: { summary: a.text, compactionId: a.note }, time: Date.now() }, sessionId); break;
+          case "summary-edit": res = doSummaryEdit(a.id, a.text); break;
+          case "summary-delete": res = doSummaryDelete(a.id); break;
           case "memoir-append": res = doMemoirAppend(a.text, a); break;
           case "memoir-draft": res = doMemoirDraft(a.limit); break;
           case "memoir-read": res = doMemoirRead(a.limit); break;
           case "wake": res = doWake(exec?.agent); break;
-          default: res = { ok: false, error: "未知 action：" + String(a.action) + "。可用：status / sync / search / bring / snapshot / rollback / block / log / export / check / guide / core-add / core-list / core-remove / summary-list / summary-add / memoir-append / memoir-draft / memoir-read / wake" };
+          case "pref-list": res = doPrefList(!!a.dryRun); break;
+          case "pref-add": res = doPrefAdd(a.text, a.scope, sessionId, a.workspaceId || null); break;
+          case "pref-confirm": res = doPrefConfirm(a.id); break;
+          case "pref-reject": res = doPrefReject(a.id); break;
+          case "pref-edit": res = doPrefEdit(a.id, a.text); break;
+          case "pref-scope": res = doPrefScope(a.id, a.scope); break;
+          case "pref-pin": res = doPrefPin(a.id, a.pin !== false); break;
+          case "pref-delete": res = doPrefDelete(a.id); break;
+          case "pref-on": res = doPrefOn(a.enabled !== false); break;
+          case "pref-mute": res = doPrefMute(); break;
+          default: res = { ok: false, error: "未知 action：" + String(a.action) + "。可用：status / sync / search / bring / snapshot / rollback / block / log / export / check / guide / core-add / core-list / core-remove / core-update / core-delete / summary-list / summary-add / summary-edit / summary-delete / memoir-append / memoir-draft / memoir-read / wake / pref-list / pref-add / pref-confirm / pref-reject / pref-edit / pref-scope / pref-pin / pref-delete / pref-on / pref-mute" };
         }
       } catch (e) { res = { ok: false, error: humanizeError(e, String(a.action)) }; }
       return JSON.parse(JSON.stringify(res));
@@ -979,5 +1395,6 @@ export function apply(ctx, config) {
     return () => { try { st.dispose?.(); } catch {} };
   });
   ctx.effect(() => { registerListeners(); });
+  ctx.effect(() => { registerPromptSection(); });
   ctx.effect(() => () => { for (const t of autoSyncTimers.values()) clearTimeout(t); autoSyncTimers.clear(); });
 }

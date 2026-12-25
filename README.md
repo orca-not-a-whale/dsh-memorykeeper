@@ -4,7 +4,7 @@
 
 仓库：https://github.com/orca-not-a-whale/dsh-memorykeeper
 
-> v0.4（2026-12-25）· 手动为主 + 消息驱动增量同步 + 只读浏览
+> v0.6（2026-12-25）· 手动为主 + 消息驱动增量同步 + 只读浏览 + 长期偏好
 
 ## 原则
 
@@ -12,6 +12,7 @@
 - **摘要只当线索**：检索结果带会话与序号，要原文按引用翻回去
 - **压缩不重复抓**：摘要直接接 DSH 的 compaction/summary 事件，不自己再跑一遍上下文
 - **核心记忆可控**：pin 的语义是「新会话带入一次」，不是「永不被压缩」——压缩归 DSH 管
+- **偏好要人点头**：规则采集只收用户原话，候选一律待确认，确认后才进提示词
 - **本地**：`memorykeeper.db` 在 `~/.dsh/memorykeeper/`，不联网、不读 key、不遍历全盘
 
 ## 记忆分层
@@ -22,12 +23,13 @@
 | 压缩摘要 | DSH 的 compaction/summary 事件 | 记住「那次聊了什么」 | 用户翻查时 |
 | 核心记忆 | 人工 core-add 钉住 | 长期不变的事实与底线 | 新会话 / wake 恢复包，一次 |
 | 回忆录 | 人工确认后 append 到 memoir.md | 自己觉得最重要的事 | 人主动读 |
+| 长期偏好 | 规则采集 + 人工确认 | 稳定习惯与底线 | 默认关闭；打开后按预算注入 |
 
 ## 工具 `memory_keeper`
 
 | action | 做什么 |
 |---|---|
-| `status` | 索引条数、会话数、快照数、压缩摘要数、核心记忆数、今日新增/命中/同步次数、上下文水位、监听状态 |
+| `status` | 索引条数、会话数、快照数、摘要数、核心记忆数、偏好状态、今日新增/命中/同步次数、上下文水位、监听状态 |
 | `sync` | 扫指定会话的 user/assistant 文字，增量灌进 FTS5（`dryRun:true` 预览） |
 | `search` | 按关键词查（FTS5/BM25），返回 id、会话、序号、日期、摘要 |
 | `bring` | 按 id 取原文（最多 1500 字） |
@@ -36,53 +38,97 @@
 | `rollback` | 用快照恢复；回滚前自动再打一份 pre-rollback 快照 |
 | `log` | 最近操作（审计表 append-only） |
 | `export` | 只读导出 JSONL |
-| `check` | 自检：库结构版本、SQLite 完整性、WAL、会话目录、面板路由、摘要监听 |
+| `check` | 自检：库结构版本、SQLite 完整性、WAL、会话目录、面板路由、摘要监听、偏好注入分节 |
 | `guide` | 上手清单 |
 | `core-add` | 钉一条核心记忆（`text` 正文、`tags` 标签） |
 | `core-list` | 列出已钉的核心记忆 |
 | `core-remove` | 取消 pin，正文仍留库中 |
+| `core-update` | 改核心记忆正文与标签，同步 core_fts；mem_fts 不动 |
+| `core-delete` | 硬删核心记忆及其 core_fts 索引 |
 | `summary-list` | 列出已归档的压缩摘要 |
 | `summary-add` | 手动补录一条摘要（`text` 正文，`note` 作 compactionId） |
+| `summary-edit` | 写 edited_text 覆盖层，同步 summaries_fts；原始 text 不动 |
+| `summary-delete` | 硬删摘要及其 summaries_fts 索引 |
+| `pref-list` | 列偏好；`dryRun:true` 只看待确认候选 |
+| `pref-add` | 手动加一条偏好，先存为 pending_review |
+| `pref-confirm` | 确认候选，转为 active 并生效 |
+| `pref-reject` | 丢弃候选 |
+| `pref-edit` | 改偏好正文 |
+| `pref-scope` | 改范围：global / workspace / session |
+| `pref-pin` | 置顶或取消置顶 |
+| `pref-delete` | 硬删偏好 |
+| `pref-on` | 开关自动召回（默认关闭） |
+| `pref-mute` | 只静音下一轮，下一轮自动恢复 |
 | `memoir-append` | 往 memoir.md 追加一条三段式（text=发生了什么；state/felt/later 可空；pinned 可选） |
 | `memoir-draft` | 从核心记忆 + 最近压缩起草候选，**只填「发生了什么」**，后两段留空；写到 memoir.draft.md，不生效 |
 | `memoir-read` | 读 memoir.md 最近几条 |
-| `wake` | 组装恢复包：核心记忆 + 回忆录 + 最近压缩 + 最近会话 + 活跃待办 |
+| `wake` | 组装恢复包：核心记忆 + 回忆录 + 最近压缩 + 最近会话 + 活跃待办 + 偏好状态 |
 
 ## v0.3 新增
 
 - **压缩落档**：挂 `session/event` 的 `compaction/summary`，摘要正文取 `event.data.summary`（`[{type:'text',text}]`），落 `summaries` 表并进独立 FTS 索引；`compaction/prune` 等无正文事件不入库；按 `compactionId` 去重
 - **自动增量 sync**：消息事件驱动，按 `last_seq` 只收新消息，30 秒节流（`config.autoSyncMs` 可调，`config.autoSync:false` 可关），失败静默不打断对话
-- **核心记忆**：`core` 表 + `pinned` 标记 + 独立 FTS，`core-add` / `core-list` / `core-remove`
+- **核心记忆**：`core` 表 + `pinned` 标记 + 独立 FTS
 - **回忆录**：`memoir.md` append-only，AI 只出候选到 `memoir.draft.md`，人确认后才进正式稿
 - **wake 恢复包**：一次组装核心记忆、回忆录、最近压缩、最近会话、活跃待办；默认不自动注入
-- **面板**：新增记忆分层卡，显示压缩摘要数、核心记忆数、摘要监听状态
-- **侧栏入口**：DSH 左侧「🐋 记忆管家」→ 只读仪表盘（上下文水位环 + 70/85 刻度、今日归档含体积/会话明细/最近 sync、近 7 日趋势、命中记录、页头健康灯）
+- **面板**：记忆分层卡、上下文水位环、今日归档、近 7 日趋势
 
 ## v0.4 新增（只读能看）
 
-- 面板顶部 tab：**总览 / 核心记忆 / 压缩摘要 / 回忆录**；只读，不提供编辑/删除
+- 面板顶部 tab：**总览 / 核心记忆 / 压缩摘要 / 回忆录**；只读
 - `/memory-panel/view?kind=core|summaries|memoir` 只读接口（同源、仍需登录）
-- 回忆录是**聪的自述**：每条三段式「发生了什么 / 当时怎么想 / 后来怎么看」（state 记录当时状态）；草稿只填第一段，后两段留空，补完再标 `pinned`（和 core 分开存）
-- 草稿按条确认；没确认不写正式 memoir.md
+- 回忆录是**自述**：每条三段式「发生了什么 / 当时怎么想 / 后来怎么看」（state 记录当时状态）；草稿只填第一段
+
+## v0.5 新增（可写可删）
+
+- `core-update` / `core-delete`：核心记忆改正文、硬删，主表与 core_fts 同事务
+- `summary-edit`：摘要走 `edited_text` 覆盖层，读取用 `COALESCE(edited_text, text)`，原始正文不动
+- `summary-delete`：摘要主表与 summaries_fts 同事务删除
+- `core-remove` 仍是「取消 pin」，和硬删分开
+
+## v0.6 新增（长期偏好）
+
+- 新表 `prefs`：`scope`（global/workspace/session）+ `session_id` + `workspace_id` + `status`（pending_review/active）+ `pinned` + `uses` + `last_used_at`，唯一索引防重复
+- **规则采集**：只听用户消息，助手消息不算；代码块、成对标签连内容、引用行、行内代码先剥掉再判；只认「以后别 / 下次记得 / 我习惯 / 默认用 / 统一用」这类显式句式
+- **不编置信度**：只有 pending_review 与 active 两档，人工 `pref-confirm` 才生效
+- **敏感信息不落库**：命中密钥、口令、手机号、身份证、连续长数字的候选整条丢弃
+- **注入**：挂 `ctx.systemPrompt.section`，`order 3300`，`interpolate:false`；开关默认关闭；单轮上限 12 条 / 约 900 字；不调 `bring`（bring 会写审计）
+- 注入文案写明「仅在本轮指令没有覆盖时参考；冲突时以本轮为准」
+- `pref-mute` 单轮静音，下一轮自动恢复
 
 ## 数据
 
-- `memorykeeper.db`：SQLite（FTS5）
-  - `meta`（schemaVersion=3）
+- `memorykeeper.db`：SQLite（FTS5，schema 5）
+  - `meta`（schemaVersion=5）
   - `sessions`（last_seq）
   - `mem_fts`（原文索引，text 最多 1200 字，仅用于展示）
-  - `summaries` + `summaries_fts`（压缩摘要，独立索引，不与原文混召回）
+  - `summaries` + `summaries_fts`（压缩摘要，含 `edited_text` 覆盖层）
   - `core` + `core_fts`（核心记忆）
+  - `prefs`（长期偏好）
   - `audit`（append-only）、`blocked`、`snapshots`
 - `memoir.md` / `memoir.draft.md`：回忆录正式稿与草稿
 - 索引坏了重跑 `sync` 即可，原文在会话日志里
 
+## 测试
+
+宿主 Node 24.22.3 下执行 `node --test`，覆盖：
+
+| 文件 | 覆盖 |
+|---|---|
+| `tests/existing.test.mjs` | status、guide、search、core 增删改查、summary 增查、check |
+| `tests/write.test.mjs` | core-update、core-delete、summary-edit 覆盖层、rollback |
+| `tests/summary-delete.test.mjs` | 摘要主表与索引同事务删除、审计留痕、不存在 id 报错 |
+| `tests/migration.test.mjs` | schema 3 旧库迁移、迁移前快照登记、原始正文不动、旧摘要可搜、回滚 |
+| `tests/prefs.test.mjs` | 注入分节 order 3300、默认关闭、候选不生效、确认生效、驳回/编辑/改范围/置顶/删除/静音、规则采集、敏感过滤、条数预算 |
+
+测试只用临时 dataDir，不碰真实 `~/.dsh/memorykeeper`。
+
 ## 已知边界
 
-- 多角色 / 多工作区隔离（`role_id` / `workspace_id`）只在 `mem_extra` 预留，逻辑未启用
-- 没有自动注入到 system prompt，wake 包需要人主动取
+- 多角色 / 多工作区隔离（`role_id` / `workspace_id`）只在 `mem_extra` 与 `prefs` 预留，`mem_fts` 侧逻辑未启用
+- 偏好注入默认关闭，需要 `pref-on` 打开；不开则完全不进 system prompt
 - 没有向量检索、时间衰减、加密
-- `wake` 里的活跃待办依赖宿主 todo 服务，宿主没有该服务时如实标为不可用
+- `wake` 里的活跃待办依赖宿主 goals 服务，宿主没有该服务时如实标为不可用
 
 ## 安装
 
