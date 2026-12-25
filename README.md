@@ -4,7 +4,7 @@
 
 仓库：https://github.com/orca-not-a-whale/dsh-memorykeeper
 
-> v0.6（2026-12-25）· 手动为主 + 消息驱动增量同步 + 只读浏览 + 长期偏好
+> v0.6.1（2026-12-25）· 修正偏好注入：同版本第二轮仍持续生效；手动为主 + 消息驱动增量同步 + 只读浏览 + 长期偏好
 
 ## 原则
 
@@ -88,6 +88,7 @@
 
 ## v0.6 新增（长期偏好）
 
+- **v0.6.1 修复**：`systemPrompt.section` 的 `text` 回调同版本不再返回空串（DSH 会把它当成撤回）；每次装配都返回渲染文本，`uses` 仍按版本只计一次。新增同版本连续装配的回归测试。
 - 新表 `prefs`：`scope`（global/workspace/session）+ `session_id` + `workspace_id` + `status`（pending_review/active）+ `pinned` + `uses` + `last_used_at`，唯一索引防重复
 - **规则采集**：只听用户消息，助手消息不算；代码块、成对标签连内容、引用行、行内代码先剥掉再判；只认「以后别 / 下次记得 / 我习惯 / 默认用 / 统一用」这类显式句式
 - **不编置信度**：只有 pending_review 与 active 两档，人工 `pref-confirm` 才生效

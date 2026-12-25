@@ -40,6 +40,20 @@ test("pref-add 先存候选，确认前不注入；确认后才进提示词", as
   assert.match(txt, /以本轮为准/, "注入要写明冲突以本轮为准");
 });
 
+test("pref-on：同版本连续装配仍持续返回偏好，不能第二轮撤回", async () => {
+  const { tools, services } = await boot();
+  const p = await call(tools, { action: "pref-add", text: "以后别写长注释", scope: "global" });
+  await call(tools, { action: "pref-confirm", id: p.id });
+  await call(tools, { action: "pref-on", enabled: true });
+  const sec = prefSection(services);
+  const first = sec.text({ agent: { id: "s1" } });
+  const second = sec.text({ agent: { id: "s1" } });
+  assert.match(first, /别写长注释/);
+  assert.equal(second, first, "同一版本第二轮也必须返回相同偏好文本（返回空串会被宿主撤回）");
+  const listed = await call(tools, { action: "pref-list" });
+  assert.equal(listed.items[0].uses, 1, "同版本重复装配只计一次 uses");
+});
+
 test("pref-reject 丢弃候选；pref-edit 改正文；pref-delete 硬删", async () => {
   const { tools } = await boot();
   const a = await call(tools, { action: "pref-add", text: "以后统一用中文回复", scope: "global" });

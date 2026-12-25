@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 export const inject = ["tools", "tokenMeter", "systemPrompt"];
 
 const SCHEMA_VERSION = 5;
-const VERSION = "0.6.0";
+const VERSION = "0.6.1";
 const STOP = new Set((
   "什么 怎么 一个 我们 你们 他们 不是 就是 这个 那个 没有 你还 记得 知道 可以 还是 现在 今天 " +
   "时候 已经 自己 觉得 因为 所以 但是 如果 然后 这样 那样 一直 有点 真的 一下 还有 说的 不了 了吗 " +
@@ -1054,12 +1054,17 @@ export function apply(ctx, config) {
             const rows = activePrefs(sid, wsId);
             if (!rows.length) return "";
             const stamp = prefState.version;
-            if (stamp !== 0 && prefState.lastVersion === stamp) return "";
-            prefState.lastVersion = stamp;
-            for (const r of rows) {
-              try { getDb().prepare("UPDATE prefs SET uses=uses+1, last_used_at=? WHERE id=?").run(Date.now(), r.id); } catch {}
+            // 同版本也要继续返回文本：DSH 收到空串会撤回这一节。
+            // 版本只控制 uses 只计一次，不能控制是否返回内容。
+            const text = renderPrefs(rows);
+            if (!text) return "";
+            if (stamp !== 0 && prefState.lastVersion !== stamp) {
+              prefState.lastVersion = stamp;
+              for (const r of rows) {
+                try { getDb().prepare("UPDATE prefs SET uses=uses+1, last_used_at=? WHERE id=?").run(Date.now(), r.id); } catch {}
+              }
             }
-            return renderPrefs(rows);
+            return text;
           } catch { return ""; }
         },
       }), "dsh-memorykeeper: 偏好注入");
