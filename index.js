@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 export const inject = ["tools", "tokenMeter"];
 
 const SCHEMA_VERSION = 3;
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 const STOP = new Set((
   "什么 怎么 一个 我们 你们 他们 不是 就是 这个 那个 没有 你还 记得 知道 可以 还是 现在 今天 " +
   "时候 已经 自己 觉得 因为 所以 但是 如果 然后 这样 那样 一直 有点 真的 一下 还有 说的 不了 了吗 " +
@@ -544,18 +544,50 @@ export function apply(ctx, config) {
 
   // ---- v0.3 ③：回忆录 memoir.md ----
   // 按时间追加，只 append 不覆盖；AI 起草走草稿文件，人确认后才进正式稿。
-  function doMemoirAppend(text) {
-    const t = String(text || "").trim();
-    if (!t) return { ok: false, error: "回忆录正文是空的" };
+  // 2026-12-25 改：回忆录是聪的自述（我=聪、梵）。三段式：发生了什么 / 当时怎么想 / 后来怎么看。
+  // 补完的条目标 pinned，另存一处，不混进核心记忆。
+  function parseMemoirEntries(raw) {
+    const sections = String(raw || "").split(/\n## /).slice(1);
+    return sections.map((sec) => {
+      const nl = sec.indexOf("\n");
+      const rawHead = nl >= 0 ? sec.slice(0, nl) : sec;
+      const body = nl >= 0 ? sec.slice(nl + 1).trim() : "";
+      const pinned = /\bpinned\b/i.test(rawHead);
+      const at = rawHead.replace(/\s*[·•-]\s*pinned.*$/i, "").trim();
+      const fields = {};
+      const chunks = body.split(/\n### /).slice(1);
+      for (const c of chunks) {
+        const i = c.indexOf("\n");
+        const name = (i >= 0 ? c.slice(0, i) : c).trim();
+        const val = (i >= 0 ? c.slice(i + 1) : "").trim();
+        if (/发生了什么/.test(name)) fields.event = val;
+        else if (/状态/.test(name)) fields.state = val;
+        else if (/怎么想/.test(name)) fields.felt = val;
+        else if (/后来怎么看/.test(name)) fields.later = val;
+      }
+      const legacy = !chunks.length;
+      const event = legacy ? body : (fields.event || "");
+      const text = [event, fields.state ? "当时状态：" + fields.state : "", fields.felt ? "当时怎么想：" + fields.felt : "", fields.later ? "后来怎么看：" + fields.later : ""].filter(Boolean).join("\n");
+      return { at, pinned, event, state: fields.state || "", felt: fields.felt || "", later: fields.later || "", complete: !!(fields.felt || "").trim() && !!(fields.later || "").trim(), text };
+    }).reverse();
+  }
+
+  function doMemoirAppend(text, opts = {}) {
+    const t = String(text ?? opts.event ?? "").trim();
+    if (!t) return { ok: false, error: "回忆录「发生了什么」是空的" };
     const now = new Date();
     const head = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-    const block = `\n## ${head}\n\n${t}\n`;
+    const state = String(opts.state ?? "").trim();
+    const felt = String(opts.felt ?? "").trim();
+    const later = String(opts.later ?? "").trim();
+    const pinned = opts.pinned === true;
+    const block = `\n## ${head}${pinned ? " · pinned" : ""}\n\n### 发生了什么\n${t}\n\n### 当时状态\n${state}\n\n### 当时怎么想\n${felt}\n\n### 后来怎么看\n${later}\n`;
     try {
       if (!fs.existsSync(MEMOIR_PATH)) fs.writeFileSync(MEMOIR_PATH, "# 回忆录\n", "utf8");
       fs.appendFileSync(MEMOIR_PATH, block, "utf8");
     } catch (e) { return { ok: false, error: humanizeError(e, "写回忆录") }; }
-    audit("memoir-append", { chars: t.length });
-    return { ok: true, file: MEMOIR_PATH, chars: t.length, at: head };
+    audit("memoir-append", { chars: t.length, pinned });
+    return { ok: true, file: MEMOIR_PATH, chars: t.length, at: head, pinned, note: "三段式条目已追加；后两段留空时可稍后由聪 / 梵补" };
   }
 
   function doMemoirDraft(k) {
@@ -565,24 +597,23 @@ export function apply(ctx, config) {
     if (!cores.length && !sums.length) {
       return { ok: false, error: "没有核心记忆也没有压缩摘要，起草不了。先 core-add 或等 DSH 压缩一次。" };
     }
-    const lines = ["# 回忆录草稿（候选，未生效）", "", `生成于 ${new Date().toLocaleString("zh-CN", { hour12: false })}`, ""];
-    if (cores.length) {
-      lines.push("## 来自核心记忆", "");
-      for (const r of cores) lines.push(`- ${String(r.text || "").slice(0, 200)}${r.tags ? `（${r.tags}）` : ""}`);
-      lines.push("");
+    const lines = ["# 回忆录草稿（候选，未生效）", "", `生成于 ${new Date().toLocaleString("zh-CN", { hour12: false })}`, "", "> 每条只填「发生了什么」；「当时状态 / 当时怎么想 / 后来怎么看」留空，由聪或梵补。补完的条目再标 pinned；按条确认后再写进 memoir.md。", ""];
+    let n = 0;
+    for (const r of cores) {
+      n += 1;
+      lines.push(`## 候选 ${n} · 来自核心记忆 #${r.id} · ${shortTime(r.at)}`, "", "### 发生了什么", String(r.text || "").slice(0, 1200), "", "### 当时状态", "", "", "### 当时怎么想", "", "", "### 后来怎么看", "", "");
     }
-    if (sums.length) {
-      lines.push("## 来自压缩摘要", "");
-      for (const r of sums) lines.push(`- ${shortTime(r.at)}｜${String(r.text || "").slice(0, 200)}`);
-      lines.push("");
+    for (const r of sums) {
+      n += 1;
+      lines.push(`## 候选 ${n} · 来自压缩摘要 #${r.id} · ${shortTime(r.at)}`, "", "### 发生了什么", String(r.text || "").slice(0, 1200), "", "### 当时状态", "", "", "### 当时怎么想", "", "", "### 后来怎么看", "", "");
     }
-    lines.push("", "> 确认后才写进 memoir.md；未确认的候选只留在本文件。", "");
+    lines.push("---", "", "（草稿，未生效）", "");
     try { fs.writeFileSync(MEMOIR_DRAFT_PATH, lines.join("\n"), "utf8"); }
     catch (e) { return { ok: false, error: humanizeError(e, "起草回忆录") }; }
     audit("memoir-draft", { cores: cores.length, summaries: sums.length });
     return {
-      ok: true, file: MEMOIR_DRAFT_PATH, candidates: cores.length + sums.length,
-      note: "草稿已生成，等你确认后再 append 进 memoir.md",
+      ok: true, file: MEMOIR_DRAFT_PATH, candidates: n,
+      note: "草稿已生成：每条只有第一段，后两段等你 / 聪补；按条确认后再 append 进 memoir.md",
     };
   }
 
@@ -590,12 +621,44 @@ export function apply(ctx, config) {
     let raw = "";
     try { raw = fs.readFileSync(MEMOIR_PATH, "utf8"); }
     catch { return { ok: true, exists: false, entries: [], note: "还没有回忆录，memoir-append 写第一条。" }; }
-    const parts = raw.split(/\n## /).slice(1);
-    const entries = parts.map((p) => {
-      const nl = p.indexOf("\n");
-      return { at: nl >= 0 ? p.slice(0, nl).trim() : "", text: (nl >= 0 ? p.slice(nl + 1) : "").trim().slice(0, 400) };
-    }).reverse().slice(0, Math.max(1, Math.min(20, Number(k) || 5)));
-    return { ok: true, exists: true, file: MEMOIR_PATH, total: parts.length, entries };
+    const all = parseMemoirEntries(raw);
+    const entries = all.slice(0, Math.max(1, Math.min(20, Number(k) || 5))).map((e) => ({ at: e.at, pinned: e.pinned, text: e.text.slice(0, 400) }));
+    return { ok: true, exists: true, file: MEMOIR_PATH, total: all.length, entries };
+  }
+
+  // ---- v0.4 「能看」：面板的三个只读列表；不改库，不做编辑 ----
+  function doCoreView() {
+    const rows = getDb().prepare("SELECT id,at,session_id,text,tags FROM core WHERE pinned=1 ORDER BY at DESC LIMIT 200").all();
+    return {
+      ok: true, count: rows.length,
+      items: rows.map((r) => ({
+        id: r.id, at: r.at, time: shortTime(r.at),
+        session: r.session_id ? shortSession(r.session_id) : null,
+        tags: r.tags || null, text: String(r.text || ""),
+      })),
+    };
+  }
+
+  function doSummaryView() {
+    const rows = getDb().prepare("SELECT id,at,session_id,seq,text,shadowed_token_count FROM summaries ORDER BY at DESC LIMIT 50").all();
+    return {
+      ok: true, count: rows.length,
+      items: rows.map((r) => ({
+        id: r.id, at: r.at, time: shortTime(r.at),
+        session: r.session_id ? shortSession(r.session_id) : null,
+        seq: r.seq || 0, shadowedTokens: r.shadowed_token_count || 0,
+        text: String(r.text || ""),
+      })),
+    };
+  }
+
+  function doMemoirView() {
+    let raw = "";
+    try { raw = fs.readFileSync(MEMOIR_PATH, "utf8"); } catch {}
+    const items = parseMemoirEntries(raw);
+    let draft = null;
+    try { if (fs.existsSync(MEMOIR_DRAFT_PATH)) draft = fs.readFileSync(MEMOIR_DRAFT_PATH, "utf8"); } catch {}
+    return { ok: true, exists: items.length > 0, total: items.length, items, draft, draftFile: MEMOIR_DRAFT_PATH };
   }
 
   // ---- v0.3 ④：wake 恢复包 ----
@@ -622,10 +685,7 @@ export function apply(ctx, config) {
     let memoir = [];
     try {
       const raw = fs.readFileSync(MEMOIR_PATH, "utf8");
-      memoir = raw.split(/\n## /).slice(1).map((p) => {
-        const nl = p.indexOf("\n");
-        return { at: nl >= 0 ? p.slice(0, nl).trim() : "", text: (nl >= 0 ? p.slice(nl + 1) : "").trim().slice(0, 240) };
-      }).reverse().slice(0, 5);
+      memoir = parseMemoirEntries(raw).slice(0, 5).map((e) => ({ at: e.at, pinned: e.pinned, text: e.text.slice(0, 240) }));
     } catch {}
     const goals = activeGoals(agent);
     const pack = {
@@ -814,10 +874,28 @@ export function apply(ctx, config) {
       res.end(payload);
     };
 
+    const sendView = (req, res) => {
+      let payload, code = 200;
+      try {
+        const u = new URL(req.url || "/", "http://127.0.0.1");
+        const kind = String(u.searchParams.get("kind") || "");
+        if (kind === "core") payload = doCoreView();
+        else if (kind === "summaries") payload = doSummaryView();
+        else if (kind === "memoir") payload = doMemoirView();
+        else { code = 400; payload = { ok: false, error: "kind 必须是 core / summaries / memoir" }; }
+      } catch (e) {
+        code = 500;
+        payload = { ok: false, error: humanizeError(e, "读取记忆视图") };
+      }
+      res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      res.end(JSON.stringify(payload));
+    };
+
     const defs = [
       { kind: "exact", path: "/memory-panel", handler: sendHtml },
       { kind: "exact", path: "/memory-panel/", handler: sendHtml },
       { kind: "exact", path: "/memory-panel/status", handler: sendStatus },
+      { kind: "exact", path: "/memory-panel/view", handler: sendView },
     ];
 
     const disposers = [];
@@ -839,15 +917,19 @@ export function apply(ctx, config) {
   const tool = {
     name: "memory_keeper",
     description:
-      "记忆管家（dsh-memorykeeper v0.3）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动注入、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么」时用。",
+      "记忆管家（dsh-memorykeeper v0.4）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动注入、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么」时用。",
     parameters: {
       action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log", "export", "check", "guide", "core-add", "core-list", "core-remove", "summary-list", "summary-add", "memoir-append", "memoir-draft", "memoir-read", "wake"], required: true, description: "要做的动作" },
       query: { type: "string", description: "search 用：要搜的话题/关键词" },
       limit: { type: "number", description: "search 默认 5 条；log / core-list / summary-list 默认 10 条" },
       id: { type: "number", description: "bring / block / rollback / core-remove 用：记忆 id、快照 id 或核心记忆 id" },
       note: { type: "string", description: "block 备注 / snapshot 备注" },
-      text: { type: "string", description: "core-add / summary-add 用：正文" },
+      text: { type: "string", description: "core-add / summary-add 用：正文；memoir-append 用：发生了什么" },
       tags: { type: "string", description: "core-add 用：标签，逗号分隔" },
+      state: { type: "string", description: "memoir-append 用：当时的状态（可空）" },
+      felt: { type: "string", description: "memoir-append 用：当时怎么想（可空，由聪 / 梵补）" },
+      later: { type: "string", description: "memoir-append 用：后来怎么看（可空，由聪 / 梵补）" },
+      pinned: { type: "boolean", description: "memoir-append 用：补完的条目再标 pinned（与 core 分开）" },
       dryRun: { type: "boolean", description: "sync 用：只看会收几条，不写库" },
       sessionId: { type: "string", description: "可选；不填用当前会话。export 不填则导出全部" },
     },
@@ -880,7 +962,7 @@ export function apply(ctx, config) {
           case "core-remove": res = doCoreRemove(a.id); break;
           case "summary-list": res = doSummaryList(a.sessionId || null, a.limit); break;
           case "summary-add": res = doArchiveSummary({ data: { summary: a.text, compactionId: a.note }, time: Date.now() }, sessionId); break;
-          case "memoir-append": res = doMemoirAppend(a.text); break;
+          case "memoir-append": res = doMemoirAppend(a.text, a); break;
           case "memoir-draft": res = doMemoirDraft(a.limit); break;
           case "memoir-read": res = doMemoirRead(a.limit); break;
           case "wake": res = doWake(exec?.agent); break;

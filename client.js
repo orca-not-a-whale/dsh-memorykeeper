@@ -30,6 +30,7 @@ window.__ModuleLoader__.load({
     const levelColor = (p) => (p >= 85 ? '#dc2626' : p >= 70 ? AMBER : '#16a34a');
     const levelWord = (p) => (p >= 70 ? '上下文准备压缩' : '正常');
     const levelNote = (p) => (p >= 85 ? '已到 85%：该收尾了，可以先 snapshot 留个底。' : p >= 70 ? '到 70% 了：准备压缩上下文，不是报警。' : '还有余量，不自动压缩。');
+    const tabStyle = (active) => ({ border: '1px solid ' + (active ? BLUE : LINE), background: active ? BLUE : 'transparent', color: active ? '#fff' : TXT, padding: '6px 12px', borderRadius: 999, cursor: 'pointer', fontSize: 12.5, fontWeight: active ? 600 : 400 });
 
     const CSS = '@keyframes mk-roll{from{transform:translateY(5px);opacity:.35}to{transform:translateY(0);opacity:1}}' +
       '.mk-num{display:inline-block;animation:mk-roll 280ms ease}' +
@@ -42,6 +43,9 @@ window.__ModuleLoader__.load({
         archive: ['M3 6.5h14v10H3z', 'M2.5 3.5h15v3h-15z', 'M8 10h4'],
         trend: ['M3 15l4-4 3 2 5-6'],
         hits: ['M9 3.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z', 'M13.3 13.3L17 17'],
+        core: ['M10 17s-6-3.8-6-8.2A3.5 3.5 0 0 1 10 6a3.5 3.5 0 0 1 6 2.8C16 13.2 10 17 10 17Z'],
+        summary: ['M5 3h7l3 3v11H5z', 'M8 9h4', 'M8 12h4'],
+        memoir: ['M4 4h5a2 2 0 0 1 2 2v11a2 2 0 0 0-2-2H4z', 'M16 4h-5a2 2 0 0 0-2 2v11a2 2 0 0 1 2-2h5z'],
       };
       const size = props.size || 15;
       return h('svg', { viewBox: '0 0 20 20', width: size, height: size, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, style: { flex: '0 0 auto', display: 'block' } },
@@ -125,10 +129,74 @@ window.__ModuleLoader__.load({
         h('span', { style: { display: 'inline-block', width: 7, height: 7, borderRadius: '50%', background: ok ? '#16a34a' : '#dc2626' } }), label);
     }
 
+    function MemoryListView(props) {
+      const kind = props.kind;
+      const [data, setData] = useState(null);
+      const [error, setError] = useState('');
+      const [readAt, setReadAt] = useState('');
+      const load = useCallback(async () => {
+        try {
+          const r = await fetch('/memory-panel/view?kind=' + encodeURIComponent(kind), { cache: 'no-store' });
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          setData(await r.json());
+          setError('');
+          setReadAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+        } catch (e) { setError(String((e && e.message) || e)); }
+      }, [kind]);
+      useEffect(() => { setData(null); setError(''); load(); }, [load]);
+
+      const title = kind === 'core' ? '核心记忆' : kind === 'summaries' ? '压缩摘要' : '回忆录';
+      const icon = kind === 'core' ? 'core' : kind === 'summaries' ? 'summary' : 'memoir';
+      const sub = kind === 'core'
+        ? 'pin 在这里的长期事实与底线 · 只在新会话 / wake 恢复包带入一次'
+        : kind === 'summaries'
+          ? 'DSH 压缩时自动落档的摘要 · 原样保存'
+          : '自己觉得最重要的事 · 正式稿与未生效草稿';
+      const items = data ? (data.items || []) : [];
+
+      let body;
+      if (!data) body = h(Empty, null, error ? '读取失败：' + error : '读取中…');
+      else if (kind === 'core') body = items.length
+        ? items.map((it) => h('article', { key: it.id, style: { padding: '10px 0', borderBottom: '1px dashed ' + LINE } },
+            h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11.5, color: SUB, marginBottom: 4 } },
+              '#' + it.id + ' · ' + it.time + (it.tags ? ' · ' + it.tags : '') + (it.session ? ' · ' + it.session : '')),
+            h('div', { style: { fontSize: 13.5, lineHeight: 1.85, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, it.text)))
+        : h(Empty, null, '还没有核心记忆。');
+      else if (kind === 'summaries') body = items.length
+        ? items.map((it, i) => h('details', { key: it.id, open: i === 0, style: { padding: '8px 0', borderBottom: '1px dashed ' + LINE } },
+            h('summary', { style: { fontSize: 12.5, color: SUB } },
+              '#' + it.id + ' · ' + it.time + ' · seq ' + it.seq + ' · ' + num(it.shadowedTokens) + ' tokens' + (it.session ? ' · ' + it.session : '')),
+            h('div', { style: { whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.85, marginTop: 8, overflowWrap: 'anywhere' } }, it.text)))
+        : h(Empty, null, '还没有压缩摘要。DSH 下次压缩（compaction/summary）时会自动落档。');
+      else {
+        body = h('div', null,
+          items.length
+            ? items.map((it, i) => h('article', { key: i, style: { padding: '10px 0', borderBottom: '1px dashed ' + LINE } },
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 10, fontSize: 11.5, color: SUB, marginBottom: 6 } },
+                  h('span', null, it.at + (it.pinned ? ' · pinned' : '')),
+                  h('span', null, it.complete ? '三段齐' : '待补')),
+                [['发生了什么', it.event], ['当时状态', it.state], ['当时怎么想', it.felt], ['后来怎么看', it.later]].map((pair, j) =>
+                  h('div', { key: j, style: { marginBottom: 4 } },
+                    h('div', { style: { fontSize: 11.5, color: SUB } }, pair[0] + '：'),
+                    h('div', { style: { fontSize: 13.5, lineHeight: 1.8, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, pair[1] || '（待补）')))))
+            : h(Empty, null, '还没有正式回忆录。'),
+          data.draft ? h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: '1px solid ' + LINE } },
+            h('div', { style: { fontSize: 12, color: SUB, marginBottom: 6 } }, '草稿（未生效，等梵确认）'),
+            h('pre', { style: { whiteSpace: 'pre-wrap', fontFamily: 'inherit', fontSize: 12.5, lineHeight: 1.7, background: 'rgba(127,127,127,.07)', borderRadius: 10, padding: '12px', margin: 0, overflowWrap: 'anywhere' } }, data.draft)) : null);
+      }
+
+      return h(Card, { title: title, icon: icon, main: true, accent: BLUE },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10, marginBottom: 6, flexWrap: 'wrap' } },
+          h('div', { style: { fontSize: 12, color: SUB } }, sub + (data ? ' · ' + num(items.length) + ' 条' : '') + (readAt ? ' · 读于 ' + readAt : '')),
+          h('button', { onClick: load, style: { border: '1px solid ' + LINE, background: 'transparent', color: TXT, padding: '4px 9px', borderRadius: 8, cursor: 'pointer', fontSize: 11.5 } }, '重新读取')),
+        body);
+    }
+
     function MemoryPanel() {
       const [d, setD] = useState(null);
       const [err, setErr] = useState('');
       const [at, setAt] = useState('');
+      const [view, setView] = useState('overview');
       const load = useCallback(async () => {
         try {
           const r = await fetch('/memory-panel/status', { cache: 'no-store' });
@@ -171,7 +239,13 @@ window.__ModuleLoader__.load({
               h(HealthLight, { health: d.health }),
               h('button', { onClick: load, style: { border: '1px solid ' + LINE, background: 'transparent', color: TXT, padding: '6px 11px', borderRadius: 8, cursor: 'pointer', fontSize: 12 } }, '重新读取'))),
 
-          h('div', { className: 'mk-grid', style: { display: 'grid', gridTemplateColumns: 'repeat(12,minmax(0,1fr))', gap: 14, alignItems: 'stretch' } },
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 } },
+            h('button', { onClick: () => setView('overview'), style: tabStyle(view === 'overview') }, '总览'),
+            h('button', { onClick: () => setView('core'), style: tabStyle(view === 'core') }, '核心记忆 ' + num(d.cores)),
+            h('button', { onClick: () => setView('summaries'), style: tabStyle(view === 'summaries') }, '压缩摘要 ' + num(d.summaries)),
+            h('button', { onClick: () => setView('memoir'), style: tabStyle(view === 'memoir') }, '回忆录')),
+
+          h('div', { className: 'mk-grid', style: { display: view === 'overview' ? 'grid' : 'none', gridTemplateColumns: 'repeat(12,minmax(0,1fr))', gap: 14, alignItems: 'stretch' } },
 
             h(Card, { title: '上下文水位', icon: 'water', main: true, accent: hasPct ? levelColor(pct) : LINE, style: { gridColumn: 'span 6' } },
               hasPct
@@ -225,6 +299,8 @@ window.__ModuleLoader__.load({
               h('div', { style: { height: 8 } }),
               h(KV, { k: '今日命中', v: num(t.todayHits) + ' 次' }),
               h(KV, { k: '屏蔽条数', v: d.blocked ? (num(d.blocked) + ' 条') : '0 条，无屏蔽' }))),
+
+          view !== 'overview' ? h(MemoryListView, { kind: view }) : null,
 
           h('div', { style: { marginTop: 14, textAlign: 'center', fontSize: 12, color: SUB, lineHeight: 1.8 } }, '只读面板 · 不自动注入 · 不自动切会话 · 不自动归档 · 导出走 memory_keeper export（JSONL）')));
     }

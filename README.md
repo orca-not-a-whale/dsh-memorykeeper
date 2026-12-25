@@ -4,7 +4,7 @@
 
 仓库：https://github.com/orca-not-a-whale/dsh-memorykeeper
 
-> v0.3（2026-12-24）· 手动为主 + 消息驱动增量同步
+> v0.4（2026-12-25）· 手动为主 + 消息驱动增量同步 + 只读浏览
 
 ## 原则
 
@@ -43,8 +43,8 @@
 | `core-remove` | 取消 pin，正文仍留库中 |
 | `summary-list` | 列出已归档的压缩摘要 |
 | `summary-add` | 手动补录一条摘要（`text` 正文，`note` 作 compactionId） |
-| `memoir-append` | 往 memoir.md 追加一条（append-only） |
-| `memoir-draft` | 从核心记忆 + 最近压缩起草候选，写到 memoir.draft.md，不生效 |
+| `memoir-append` | 往 memoir.md 追加一条三段式（text=发生了什么；state/felt/later 可空；pinned 可选） |
+| `memoir-draft` | 从核心记忆 + 最近压缩起草候选，**只填「发生了什么」**，后两段留空；写到 memoir.draft.md，不生效 |
 | `memoir-read` | 读 memoir.md 最近几条 |
 | `wake` | 组装恢复包：核心记忆 + 回忆录 + 最近压缩 + 最近会话 + 活跃待办 |
 
@@ -57,6 +57,13 @@
 - **wake 恢复包**：一次组装核心记忆、回忆录、最近压缩、最近会话、活跃待办；默认不自动注入
 - **面板**：新增记忆分层卡，显示压缩摘要数、核心记忆数、摘要监听状态
 - **侧栏入口**：DSH 左侧「🐋 记忆管家」→ 只读仪表盘（上下文水位环 + 70/85 刻度、今日归档含体积/会话明细/最近 sync、近 7 日趋势、命中记录、页头健康灯）
+
+## v0.4 新增（只读能看）
+
+- 面板顶部 tab：**总览 / 核心记忆 / 压缩摘要 / 回忆录**；只读，不提供编辑/删除
+- `/memory-panel/view?kind=core|summaries|memoir` 只读接口（同源、仍需登录）
+- 回忆录是**聪的自述**：每条三段式「发生了什么 / 当时怎么想 / 后来怎么看」（state 记录当时状态）；草稿只填第一段，后两段留空，补完再标 `pinned`（和 core 分开存）
+- 草稿按条确认；没确认不写正式 memoir.md
 
 ## 数据
 
