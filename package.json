@@ -1,6 +1,6 @@
 {
   "name": "dsh-memorykeeper",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "记忆管家 —— 给 DSH 的本地长期记忆：原文只留 DSH，摘要只当线索；压缩摘要与核心记忆分层归档，按需检索、可手动带入、可快照回滚、只读导出。",
   "type": "module",
   "exports": {

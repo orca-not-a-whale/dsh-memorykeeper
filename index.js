@@ -1,4 +1,4 @@
-// dsh-memorykeeper v0.6 —— 「记忆管家」（2026-12-25）
+// dsh-memorykeeper v0.6.2 —— 「记忆管家」（2026-12-25）
 // 原则：原文归 DSH（session log 只追加，不复制、不改写）；本插件只做一个本地 sidecar 库：
 //   - FTS5/BM25 词面索引（引用 sessionId + seq，excerpt 用于显示）
 //   - 手动命令：status / sync / search / bring / block / snapshot / rollback / log / export / check
@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 export const inject = ["tools", "tokenMeter", "systemPrompt"];
 
 const SCHEMA_VERSION = 5;
-const VERSION = "0.6.1";
+const VERSION = "0.6.2";
 const STOP = new Set((
   "什么 怎么 一个 我们 你们 他们 不是 就是 这个 那个 没有 你还 记得 知道 可以 还是 现在 今天 " +
   "时候 已经 自己 觉得 因为 所以 但是 如果 然后 这样 那样 一直 有点 真的 一下 还有 说的 不了 了吗 " +
@@ -214,6 +214,24 @@ export function apply(ctx, config) {
         .run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800));
     } catch {}
   }
+  // 枚举 ~/.dsh/sessions 下全部会话日志，供回填扫描
+  function sessionFiles() {
+    const root = path.join(os.homedir(), ".dsh", "sessions");
+    const out = [];
+    let projs = [];
+    try { projs = fs.readdirSync(root); } catch { return out; }
+    for (const p of projs) {
+      const dir = path.join(root, p);
+      let sessions = [];
+      try { sessions = fs.readdirSync(dir); } catch { continue; }
+      for (const sid of sessions) {
+        const f = path.join(dir, sid, "session.v4.jsonl.zstd");
+        if (fs.existsSync(f)) out.push({ sessionId: sid, file: f });
+      }
+    }
+    return out;
+  }
+
   function sessionFile(sessionId) {
     const root = path.join(os.homedir(), ".dsh", "sessions");
     let projs = [];
@@ -659,6 +677,78 @@ export function apply(ctx, config) {
     } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
     audit("summary-delete", { id: Number(id), hard: true });
     return { ok: true, id: Number(id), note: "已硬删摘要及其 summaries_fts 索引" };
+  }
+
+  // 旧压缩摘要回填：扫全部会话日志里的 compaction/summary，按 compaction_id 幂等入库。
+  // 只读会话日志，不改一个字节；输出结构化 JSON 报告。
+  function doBackfill(sessionId, dryRun) {
+    const targets = sessionId
+      ? sessionFiles().filter((x) => x.sessionId === sessionId)
+      : sessionFiles();
+    const report = {
+      ok: true, dryRun: !!dryRun,
+      scannedSessions: targets.length,
+      foundSummaries: 0, inserted: 0,
+      skippedExisting: 0, skippedEmpty: 0, noCompactionId: 0,
+      insertedIds: [], errors: [],
+    };
+    if (!targets.length) {
+      report.ok = false;
+      report.errors.push(sessionId ? "找不到会话文件: " + sessionId : "~/.dsh/sessions 下没有会话日志");
+      return report;
+    }
+    const c = getDb();
+    for (const t of targets) {
+      let lines;
+      try {
+        lines = zlib.zstdDecompressSync(fs.readFileSync(t.file)).toString("utf8").split("\n");
+      } catch (e) {
+        report.errors.push(t.sessionId + " 解压失败: " + String(e?.message || e));
+        continue;
+      }
+      for (const ln of lines) {
+        if (!ln.trim()) continue;
+        let o; try { o = JSON.parse(ln); } catch { continue; }
+        if (o.type !== "compaction/summary") continue;
+        report.foundSummaries += 1;
+        const d = o.data || {};
+        const text = summaryTextOf(o);
+        if (!text) { report.skippedEmpty += 1; continue; }
+        const compactionId = d.compactionId ? String(d.compactionId) : null;
+        if (compactionId) {
+          const dup = c.prepare("SELECT id FROM summaries WHERE compaction_id=?").get(compactionId);
+          if (dup) { report.skippedExisting += 1; continue; }
+        } else {
+          report.noCompactionId += 1;
+          const dup = c.prepare("SELECT id FROM summaries WHERE session_id=? AND seq=? AND IFNULL(compaction_id,'')=''")
+            .get(t.sessionId, Number(d.seq || o.seq || 0) || 0);
+          if (dup) { report.skippedExisting += 1; continue; }
+        }
+        if (dryRun) { report.inserted += 1; continue; }
+        const seq = Number(d.seq || o.seq || 0) || 0;
+        const at = Number(o.time || Date.now()) || Date.now();
+        const shadowed = Array.isArray(d.shadowedSeqs) ? d.shadowedSeqs : null;
+        const usage = d.usage ? JSON.stringify(d.usage).slice(0, 600) : null;
+        try {
+          const info = c.prepare(`INSERT INTO summaries(session_id,seq,compaction_id,at,text,shadowed_seqs,shadowed_token_count,usage,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?)`).run(
+            t.sessionId, seq, compactionId, at, text.slice(0, 20000),
+            shadowed ? JSON.stringify(shadowed).slice(0, 2000) : null,
+            Number(d.shadowedTokenCount) || 0, usage, Date.now());
+          const id = Number(info.lastInsertRowid);
+          const toks = tokenize(text).join(" ");
+          if (toks) c.prepare("INSERT INTO summaries_fts(tokens, summary_id) VALUES(?,?)").run(toks, id);
+          report.inserted += 1;
+          report.insertedIds.push(id);
+        } catch (e) {
+          report.errors.push(t.sessionId + " 第 " + seq + " 条写入失败: " + String(e?.message || e));
+        }
+      }
+    }
+    if (!dryRun && report.inserted > 0) {
+      audit("backfill", { inserted: report.inserted, scanned: report.scannedSessions, ids: report.insertedIds.slice(0, 50) });
+    }
+    return report;
   }
 
   // ---- v0.3 ③：回忆录 memoir.md ----
@@ -1231,6 +1321,7 @@ export function apply(ctx, config) {
         "9. 怀疑库有问题跑 check，会告诉你哪一步不对、怎么修。",
         "10. 核心记忆用 core-add；回忆录先 memoir-draft 出候选，确认后再 memoir-append；新会话先 wake 取恢复包。",
         "11. 压缩摘要自动落档（compaction/summary）；消息自动增量 sync（默认 30 秒节流）。",
+        "12. 旧会话里已经压过、但没进库的摘要，用 backfill 一次性补：按 compaction_id 幂等，可先 dryRun 看报告。",
       ],
       note: "自动只做两件：增量 sync 与压缩摘要落档。不自动注入、不自动切会话、不自动改会话日志。",
     };
@@ -1320,9 +1411,9 @@ export function apply(ctx, config) {
   const tool = {
     name: "memory_keeper",
     description:
-      "记忆管家（dsh-memorykeeper v0.6）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录、长期偏好（候选需人工确认，自动召回默认关闭）；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么 / 记住我的偏好」时用。",
+      "记忆管家（dsh-memorykeeper v0.6.2）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录、长期偏好（候选需人工确认，自动召回默认关闭）；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么 / 记住我的偏好」时用。",
     parameters: {
-      action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log", "export", "check", "guide", "core-add", "core-list", "core-remove", "core-update", "core-delete", "summary-list", "summary-add", "summary-edit", "summary-delete", "memoir-append", "memoir-draft", "memoir-read", "wake", "pref-list", "pref-add", "pref-confirm", "pref-reject", "pref-edit", "pref-scope", "pref-pin", "pref-delete", "pref-on", "pref-mute"], required: true, description: "要做的动作" },
+      action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log", "export", "check", "guide", "core-add", "core-list", "core-remove", "core-update", "core-delete", "summary-list", "summary-add", "summary-edit", "summary-delete", "memoir-append", "memoir-draft", "memoir-read", "wake", "backfill", "pref-list", "pref-add", "pref-confirm", "pref-reject", "pref-edit", "pref-scope", "pref-pin", "pref-delete", "pref-on", "pref-mute"], required: true, description: "要做的动作" },
       query: { type: "string", description: "search 用：要搜的话题/关键词" },
       limit: { type: "number", description: "search 默认 5 条；log / core-list / summary-list 默认 10 条" },
       id: { type: "number", description: "bring / block / rollback / core-remove / core-update / core-delete / summary-edit / summary-delete 用：记忆 id、快照 id 或核心记忆 id" },
@@ -1377,6 +1468,7 @@ export function apply(ctx, config) {
           case "memoir-draft": res = doMemoirDraft(a.limit); break;
           case "memoir-read": res = doMemoirRead(a.limit); break;
           case "wake": res = doWake(exec?.agent); break;
+          case "backfill": res = doBackfill(a.sessionId || null, !!a.dryRun); break;
           case "pref-list": res = doPrefList(!!a.dryRun); break;
           case "pref-add": res = doPrefAdd(a.text, a.scope, sessionId, a.workspaceId || null); break;
           case "pref-confirm": res = doPrefConfirm(a.id); break;
@@ -1387,7 +1479,7 @@ export function apply(ctx, config) {
           case "pref-delete": res = doPrefDelete(a.id); break;
           case "pref-on": res = doPrefOn(a.enabled !== false); break;
           case "pref-mute": res = doPrefMute(); break;
-          default: res = { ok: false, error: "未知 action：" + String(a.action) + "。可用：status / sync / search / bring / snapshot / rollback / block / log / export / check / guide / core-add / core-list / core-remove / core-update / core-delete / summary-list / summary-add / summary-edit / summary-delete / memoir-append / memoir-draft / memoir-read / wake / pref-list / pref-add / pref-confirm / pref-reject / pref-edit / pref-scope / pref-pin / pref-delete / pref-on / pref-mute" };
+          default: res = { ok: false, error: "未知 action：" + String(a.action) + "。可用：status / sync / search / bring / snapshot / rollback / block / log / export / check / guide / core-add / core-list / core-remove / core-update / core-delete / summary-list / summary-add / summary-edit / summary-delete / memoir-append / memoir-draft / memoir-read / wake / backfill / pref-list / pref-add / pref-confirm / pref-reject / pref-edit / pref-scope / pref-pin / pref-delete / pref-on / pref-mute" };
         }
       } catch (e) { res = { ok: false, error: humanizeError(e, String(a.action)) }; }
       return JSON.parse(JSON.stringify(res));

@@ -4,7 +4,7 @@
 
 仓库：https://github.com/orca-not-a-whale/dsh-memorykeeper
 
-> v0.6.1（2026-12-25）· 修正偏好注入：同版本第二轮仍持续生效；手动为主 + 消息驱动增量同步 + 只读浏览 + 长期偏好
+> v0.6.2（2026-12-25）· 修正偏好注入同版本撤回 + 旧压缩摘要回填；手动为主 + 消息驱动增量同步 + 只读浏览 + 长期偏好
 
 ## 原则
 
@@ -63,6 +63,7 @@
 | `memoir-draft` | 从核心记忆 + 最近压缩起草候选，**只填「发生了什么」**，后两段留空；写到 memoir.draft.md，不生效 |
 | `memoir-read` | 读 memoir.md 最近几条 |
 | `wake` | 组装恢复包：核心记忆 + 回忆录 + 最近压缩 + 最近会话 + 活跃待办 + 偏好状态 |
+| `backfill` | 扫全部会话日志里的压缩摘要，按 compaction_id 幂等补入库；`dryRun:true` 只出报告不写库 |
 
 ## v0.3 新增
 
@@ -89,6 +90,7 @@
 ## v0.6 新增（长期偏好）
 
 - **v0.6.1 修复**：`systemPrompt.section` 的 `text` 回调同版本不再返回空串（DSH 会把它当成撤回）；每次装配都返回渲染文本，`uses` 仍按版本只计一次。新增同版本连续装配的回归测试。
+- **v0.6.2 新增**：`backfill` 回填旧压缩摘要。遍历 `~/.dsh/sessions` 下全部会话日志，只读解压、找 `compaction/summary`，按 `compaction_id` 幂等入库（无标识的老格式按「会话 + 序号」去重），同步写 `summaries_fts`，输出 JSON 报告：扫了几个会话、找到几条、新增几条、已存在几条、空正文几条、无标识几条、失败明细。
 - 新表 `prefs`：`scope`（global/workspace/session）+ `session_id` + `workspace_id` + `status`（pending_review/active）+ `pinned` + `uses` + `last_used_at`，唯一索引防重复
 - **规则采集**：只听用户消息，助手消息不算；代码块、成对标签连内容、引用行、行内代码先剥掉再判；只认「以后别 / 下次记得 / 我习惯 / 默认用 / 统一用」这类显式句式
 - **不编置信度**：只有 pending_review 与 active 两档，人工 `pref-confirm` 才生效
@@ -121,6 +123,7 @@
 | `tests/summary-delete.test.mjs` | 摘要主表与索引同事务删除、审计留痕、不存在 id 报错 |
 | `tests/migration.test.mjs` | schema 3 旧库迁移、迁移前快照登记、原始正文不动、旧摘要可搜、回滚 |
 | `tests/prefs.test.mjs` | 注入分节 order 3300、默认关闭、候选不生效、确认生效、驳回/编辑/改范围/置顶/删除/静音、规则采集、敏感过滤、条数预算 |
+| `tests/backfill.test.mjs` | 旧摘要回填幂等、dryRun 不写库、指定不存在会话时报错 |
 
 测试只用临时 dataDir，不碰真实 `~/.dsh/memorykeeper`。
 
