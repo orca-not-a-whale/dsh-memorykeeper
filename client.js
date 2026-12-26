@@ -294,9 +294,13 @@ window.__ModuleLoader__.load({
       const [view, setView] = useState('overview');
       const load = useCallback(async () => {
         try {
+          console.log(location.href, location.origin, location.protocol, document.baseURI);
+          console.log('fetch URL:', new URL('/memory-panel/status', document.baseURI).href);
           const r = await fetch('/memory-panel/status', { cache: 'no-store' });
+          const raw = await r.text();
+          console.log('res.url:', r.url, '| status:', r.status, '| ct:', r.headers.get('content-type'), '| head:', raw.slice(0, 200));
           if (!r.ok) throw new Error('HTTP ' + r.status);
-          const j = await r.json();
+          const j = JSON.parse(raw);
           setD(j); setErr(''); setAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
         } catch (e) { setErr(String((e && e.message) || e)); }
       }, []);

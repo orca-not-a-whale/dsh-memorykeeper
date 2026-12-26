@@ -1,4 +1,4 @@
-// dsh-memorykeeper v0.7.0 —— 「记忆管家」（2026-12-26）
+// dsh-memorykeeper v0.7.1 —— 「记忆管家」（2026-12-26）
 // 原则：原文归 DSH（session log 只追加，不复制、不改写）；本插件只做一个本地 sidecar 库：
 //   - FTS5/BM25 词面索引（引用 sessionId + seq，excerpt 用于显示）
 //   - 手动命令：status / sync / search / bring / block / snapshot / rollback / log / export / check
@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 export const inject = ["tools", "tokenMeter", "systemPrompt"];
 
 const SCHEMA_VERSION = 5;
-const VERSION = "0.7.0";
+const VERSION = "0.7.1";
 const STOP = new Set((
   "什么 怎么 一个 我们 你们 他们 不是 就是 这个 那个 没有 你还 记得 知道 可以 还是 现在 今天 " +
   "时候 已经 自己 觉得 因为 所以 但是 如果 然后 这样 那样 一直 有点 真的 一下 还有 说的 不了 了吗 " +
@@ -99,7 +99,20 @@ function humanizeError(e, action) {
   return `${action} 出错了：${raw}。可以先 memory_keeper status 看看库是否正常。`;
 }
 
+const MK_BOOT_LOG = "C:/Users/Lenovo/.dsh/mk-boot.log";
+function mkBoot(tag, extra) {
+  try {
+    fs.appendFileSync(MK_BOOT_LOG, JSON.stringify({ at: new Date().toISOString(), pid: process.pid, tag, ...extra }) + "\n");
+  } catch {}
+}
+
 export function apply(ctx, config) {
+  let wsProbe = "unread";
+  try {
+    const w = typeof ctx.get === "function" ? ctx.get("webServer") : null;
+    wsProbe = w ? (typeof w.register === "function" ? "ok" : "no-register") : "null";
+  } catch (e) { wsProbe = "throw:" + String(e?.message || e); }
+  mkBoot("apply", { wsProbe, configKeys: config ? Object.keys(config) : [] });
   const dataDir = (config && config.dataDir) || process.env.DSH_MEMORYKEEPER_DIR || path.join(os.homedir(), ".dsh", "memorykeeper");
   const DB_PATH = path.join(dataDir, "memorykeeper.db");
   const SNAP_DIR = path.join(dataDir, "snapshots");
@@ -157,7 +170,11 @@ export function apply(ctx, config) {
   let lastSessionId = null;
 
   // 路由注册结果，供 check 动作汇报（拿不到 webServer 时不静默失败）
-  const routeState = { ok: false, reason: "尚未注册", routes: [], errors: [] };
+  // mounted 表示真的挂上了；attempts 是兜底探测次数，方便 check 说明"等过但没等到"
+  const routeState = { ok: false, reason: "等待宿主 webServer 服务就绪", routes: [], errors: [], mounted: false, attempts: 0 };
+  let routeDisposed = false;
+  let routeTimer = null;
+  let routeInjectFiber = null;
 
   let dbModule = null;
   function getDb() {
@@ -1331,15 +1348,10 @@ export function apply(ctx, config) {
   // HTTP 路由：给面板提供取数入口。
   // DSH 契约：ws.register({ kind: 'exact'|'prefix', path, handler(req,res) })，handler 用 Node 风格写 res。
   // 拿不到 webServer 就把原因记进 routeState，check 会报出来，不静默失败。
-  function registerRoutes() {
-    // 不把 webServer 写进 inject（没有 Web 的宿主也要能加载），所以不能用 ctx.webServer 直读，
-    // 只能走可选访问 ctx.get("webServer")；直接读未 inject 的服务会抛 "cannot get property ... without inject"。
-    const ws = typeof ctx.get === "function" ? ctx.get("webServer") : null;
-    if (!ws || typeof ws.register !== "function") {
-      routeState.ok = false;
-      routeState.reason = "webServer 服务不可用，面板取不到数；可先用 memory_keeper status 查看";
-      return routeState;
-    }
+  // 真正挂路由。幂等：挂过一次就不再挂，避免重复注册五条。
+  function mountRoutes(ws) {
+    if (!ws || typeof ws.register !== "function") return routeState;
+    if (routeState.mounted) return routeState;
 
     let panelFile;
     try { panelFile = path.join(path.dirname(fileURLToPath(import.meta.url)), "memory-panel.html"); }
@@ -1358,6 +1370,18 @@ export function apply(ctx, config) {
     };
 
     const sendStatus = (req, res) => {
+      try {
+        fs.appendFileSync(MK_BOOT_LOG, JSON.stringify({
+          at: new Date().toISOString(),
+          pid: process.pid,
+          hit: "status",
+          host: req.headers?.host || null,
+          origin: req.headers?.origin || null,
+          referer: req.headers?.referer || null,
+          ua: req.headers?.["user-agent"] || null,
+          cookie: (req.headers?.cookie || "").split(";").map((s) => s.trim().split("=")[0]).join(","),
+        }) + "\n");
+      } catch {}
       let payload;
       try { payload = JSON.stringify(doStatus(lastSessionId, lastSession), null, 2); }
       catch (e) {
@@ -1412,12 +1436,28 @@ export function apply(ctx, config) {
       req.on("error", reject);
     });
 
+    // 同源判定：有 Origin 就必须与 Host 同源；浏览器跨站表单/脚本一律拒。
+    // Sec-Fetch-Site 由浏览器强制写入，跨站时是 cross-site，同源/直连是 same-origin/none。
+    const sameOrigin = (req) => {
+      const host = String(req.headers?.host || "");
+      if (!host) return false;
+      const site = String(req.headers?.["sec-fetch-site"] || "");
+      if (site && site !== "same-origin" && site !== "none") return false;
+      const origin = String(req.headers?.origin || "");
+      if (!origin) return true; // 非浏览器直连（curl 等）没有 Origin，靠 cookie 兜底
+      try {
+        const o = new URL(origin);
+        return o.host === host;
+      } catch { return false; }
+    };
+
     const sendPref = async (req, res) => {
       const reply = (code, payload) => {
         res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
         res.end(JSON.stringify(payload));
       };
       if (req.method !== "POST") return reply(405, { ok: false, error: "这个入口只接受 POST" });
+      if (!sameOrigin(req)) return reply(403, { ok: false, error: "拒绝跨站写入" });
 
       let body;
       try { body = await readJsonBody(req); }
@@ -1470,16 +1510,78 @@ export function apply(ctx, config) {
         routeState.errors.push(route.path + " → " + String(e?.message || e));
       }
     }
+    routeState.mounted = true;
     routeState.ok = routeState.errors.length === 0;
-    if (!routeState.ok) routeState.reason = "部分路由注册失败：" + routeState.errors.join("；");
-    routeState.dispose = () => { for (const d of disposers) { try { d(); } catch {} } };
+    routeState.reason = routeState.ok ? "ok" : "部分路由注册失败：" + routeState.errors.join("；");
+    routeState.dispose = () => { routeState.mounted = false; for (const d of disposers) { try { d(); } catch {} } };
+    try {
+      mkBoot("routes-ok", {
+        routes: routeState.routes,
+        errors: routeState.errors,
+        port: ws.port,
+        protocol: ws.protocol,
+        origin: typeof ws.getOrigin === "function" ? ws.getOrigin() : null,
+      });
+    } catch {}
     return routeState;
+  }
+
+  // 等 webServer 就绪再挂路由。
+  // 首选 ctx.inject(["webServer"], ...)：宿主服务就绪才回调，没有 Web 的宿主永不回调，工具照常可用。
+  // 宿主版本没有 inject 时，退到有上限的退避探测（0.5s / 1s / 2s / 4s，共 4 次，封顶约 7.5s）。
+  function bindRoutes() {
+    const ready = typeof ctx.get === "function" ? ctx.get("webServer") : null;
+    if (ready && typeof ready.register === "function") {
+      mountRoutes(ready);
+      return () => {};
+    }
+
+    let fiber = null;
+    if (typeof ctx.inject === "function") {
+      try {
+        fiber = ctx.inject(["webServer"], (childCtx) => {
+          const ws = typeof childCtx?.get === "function" ? childCtx.get("webServer") : childCtx?.webServer;
+          if (ws) mountRoutes(ws);
+        });
+      } catch (e) {
+        routeState.errors.push("inject 等待失败：" + String(e?.message || e));
+      }
+    }
+
+    const delays = [500, 1000, 2000, 4000];
+    let i = 0;
+    const probe = () => {
+      if (routeDisposed || routeState.mounted) return;
+      const ws = typeof ctx.get === "function" ? ctx.get("webServer") : null;
+      if (ws && typeof ws.register === "function") {
+        mountRoutes(ws);
+        return;
+      }
+      if (i >= delays.length) {
+        routeState.ok = false;
+        routeState.reason = "等待 webServer 约 7.5 秒仍未就绪，面板取不到数；记忆工具本身可用";
+        mkBoot("routes-skip", { reason: routeState.reason, attempts: routeState.attempts });
+        return;
+      }
+      routeState.attempts += 1;
+      routeTimer = setTimeout(probe, delays[i]);
+      i += 1;
+    };
+    routeTimer = setTimeout(probe, delays[0]);
+    i = 1;
+
+    return () => {
+      routeDisposed = true;
+      if (routeTimer) { try { clearTimeout(routeTimer); } catch {} routeTimer = null; }
+      try { fiber?.dispose?.(); } catch {}
+      try { routeState.dispose?.(); } catch {}
+    };
   }
 
   const tool = {
     name: "memory_keeper",
     description:
-      "记忆管家（dsh-memorykeeper v0.7.0）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录、长期偏好（候选需人工确认，自动召回默认关闭）；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么 / 记住我的偏好」时用。",
+      "记忆管家（dsh-memorykeeper v0.7.1）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录、长期偏好（候选需人工确认，自动召回默认关闭）；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么 / 记住我的偏好」时用。",
     parameters: {
       action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log", "export", "check", "guide", "core-add", "core-list", "core-remove", "core-update", "core-delete", "summary-list", "summary-add", "summary-edit", "summary-delete", "memoir-append", "memoir-draft", "memoir-read", "wake", "backfill", "pref-list", "pref-add", "pref-confirm", "pref-reject", "pref-edit", "pref-scope", "pref-pin", "pref-delete", "pref-on", "pref-mute"], required: true, description: "要做的动作" },
       query: { type: "string", description: "search 用：要搜的话题/关键词" },
@@ -1555,10 +1657,7 @@ export function apply(ctx, config) {
   };
 
   ctx.effect(() => ctx.tools.register(tool));
-  ctx.effect(() => {
-    const st = registerRoutes();
-    return () => { try { st.dispose?.(); } catch {} };
-  });
+  ctx.effect(() => bindRoutes());
   ctx.effect(() => { registerListeners(); });
   ctx.effect(() => { registerPromptSection(); });
   ctx.effect(() => () => { for (const t of autoSyncTimers.values()) clearTimeout(t); autoSyncTimers.clear(); });

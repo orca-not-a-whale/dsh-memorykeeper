@@ -34,9 +34,10 @@ async function bootWithRoutes() {
 }
 
 // 造一个够用的假 req：EventEmitter + method
-function fakeReq(method, body) {
+function fakeReq(method, body, headers) {
   const req = new EventEmitter();
   req.method = method;
+  req.headers = headers || { host: "127.0.0.1:3000" };
   setImmediate(() => {
     if (body !== undefined) req.emit("data", Buffer.from(body, "utf8"));
     req.emit("end");
@@ -55,9 +56,9 @@ function fakeRes() {
   return res;
 }
 
-async function hit(route, method, body) {
+async function hit(route, method, body, headers) {
   const res = fakeRes();
-  await route.handler(fakeReq(method, body), res);
+  await route.handler(fakeReq(method, body, headers), res);
   let json = null;
   try { json = JSON.parse(res.body); } catch {}
   return { code: res.statusCode, json, raw: res.body };
@@ -166,4 +167,33 @@ test("面板写路由：确认后注入文本真的会带出来（同版本多�
   const t2 = sec.text({ agent: { id: "sess-panel" } });
   assert.ok(t1.includes("别加注释"));
   assert.equal(t2, t1, "第二轮不能撤回");
+});
+test("面板写路由：跨站 Origin 被 403 拒", async () => {
+  const { routes, tools } = await bootWithRoutes();
+  const route = routes.get("/memory-panel/pref");
+
+  const cross = await hit(route, "POST", JSON.stringify({ action: "add", text: "跨站写的" }),
+    { host: "127.0.0.1:3000", origin: "https://evil.example.com" });
+  assert.equal(cross.code, 403);
+  assert.match(cross.json.error, /跨站/);
+
+  const list = await tools.find((t) => t.name === "memory_keeper").execute({ action: "pref-list" }, {});
+  assert.equal(list.count, 0, "跨站请求不该落库");
+});
+
+test("面板写路由：Sec-Fetch-Site=cross-site 被拒", async () => {
+  const { routes } = await bootWithRoutes();
+  const route = routes.get("/memory-panel/pref");
+  const r = await hit(route, "POST", JSON.stringify({ action: "list" }),
+    { host: "127.0.0.1:3000", "sec-fetch-site": "cross-site" });
+  assert.equal(r.code, 403);
+});
+
+test("面板写路由：同源 Origin 放行", async () => {
+  const { routes } = await bootWithRoutes();
+  const route = routes.get("/memory-panel/pref");
+  const r = await hit(route, "POST", JSON.stringify({ action: "list" }),
+    { host: "127.0.0.1:3000", origin: "http://127.0.0.1:3000", "sec-fetch-site": "same-origin" });
+  assert.equal(r.code, 200);
+  assert.equal(r.json.ok, true);
 });
