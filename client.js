@@ -134,6 +134,10 @@ window.__ModuleLoader__.load({
       const [data, setData] = useState(null);
       const [error, setError] = useState('');
       const [readAt, setReadAt] = useState('');
+      const [editingId, setEditingId] = useState(null);
+      const [editText, setEditText] = useState('');
+      const [busy, setBusy] = useState(false);
+      const [notice, setNotice] = useState('');
       const load = useCallback(async () => {
         try {
           const r = await fetch('/memory-panel/view?kind=' + encodeURIComponent(kind), { cache: 'no-store' });
@@ -153,6 +157,54 @@ window.__ModuleLoader__.load({
           ? 'DSH 压缩时自动落档的摘要 · 原样保存'
           : '自己觉得最重要的事 · 正式稿与未生效草稿';
       const items = data ? (data.items || []) : [];
+      const btn = (danger) => ({ border: '1px solid ' + (danger ? 'rgba(220,38,38,.45)' : LINE), background: 'transparent', color: danger ? '#b91c1c' : TXT, padding: '3px 9px', borderRadius: 7, cursor: busy ? 'not-allowed' : 'pointer', fontSize: 11.5, opacity: busy ? 0.6 : 1 });
+
+      // 每次都先取一张一次性凭证，再拿同一份正文提交；改过字再保存就会重新取，凭证只留在闭包里。
+      const saveEdit = async (it) => {
+        const text = editText.trim();
+        if (!text) { setNotice('正文不能为空。'); return; }
+        setBusy(true); setNotice('');
+        try {
+          const tr = await fetch('/memory-panel/confirm-token', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              kind: kind === 'core' ? 'core' : 'summary',
+              action: kind === 'core' ? 'update' : 'edit',
+              id: it.id,
+              payload: text,
+            }),
+          });
+          const tj = await tr.json().catch(() => ({ ok: false, error: 'HTTP ' + tr.status }));
+          if (!tj.ok) throw new Error(tj.error || ('HTTP ' + tr.status));
+          const ur = await fetch(kind === 'core' ? '/memory-panel/core' : '/memory-panel/summary', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: kind === 'core' ? 'update' : 'edit', id: it.id, text, token: tj.token }),
+          });
+          const uj = await ur.json().catch(() => ({ ok: false, error: 'HTTP ' + ur.status }));
+          if (!uj.ok) {
+            if (ur.status === 409) throw new Error('确认已失效，请重新确认。');
+            if (ur.status === 404) throw new Error('这条记忆已经不存在了，重新读取后再试。');
+            if (ur.status === 400) throw new Error('请求参数不对：' + (uj.error || ''));
+            if (ur.status === 500) throw new Error('服务端写入失败，稍后再试。');
+            throw new Error(uj.error || ('HTTP ' + ur.status));
+          }
+          setEditingId(null); setEditText('');
+          await load();
+        } catch (e) { setNotice(String((e && e.message) || e)); }
+        finally { setBusy(false); }
+      };
+
+      const editor = (it) => h('div', { style: { marginTop: 8 } },
+        h('textarea', {
+          value: editText, onChange: (e) => setEditText(e.target.value), rows: 4,
+          style: { width: '100%', boxSizing: 'border-box', padding: '8px 10px', border: '1px solid ' + LINE, borderRadius: 8, fontSize: 13, lineHeight: 1.7, background: 'transparent', color: TXT, resize: 'vertical', fontFamily: 'inherit' },
+        }),
+        h('div', { style: { display: 'flex', gap: 6, marginTop: 6, alignItems: 'center', flexWrap: 'wrap' } },
+          h('button', { onClick: () => saveEdit(it), disabled: busy, style: btn(false) }, busy ? '保存中…' : '保存'),
+          h('button', { onClick: () => { setEditingId(null); setEditText(''); setNotice(''); }, style: btn(false) }, '取消'),
+          h('span', { style: { fontSize: 11.5, color: SUB } }, '保存会先取一次性凭证；改过字再保存会重新取。')));
 
       let body;
       if (!data) body = h(Empty, null, error ? '读取失败：' + error : '读取中…');
@@ -160,13 +212,21 @@ window.__ModuleLoader__.load({
         ? items.map((it) => h('article', { key: it.id, style: { padding: '10px 0', borderBottom: '1px dashed ' + LINE } },
             h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11.5, color: SUB, marginBottom: 4 } },
               '#' + it.id + ' · ' + it.time + (it.tags ? ' · ' + it.tags : '') + (it.session ? ' · ' + it.session : '')),
-            h('div', { style: { fontSize: 13.5, lineHeight: 1.85, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, it.text)))
+            h('div', { style: { fontSize: 13.5, lineHeight: 1.85, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } }, it.text),
+            editingId === it.id
+              ? editor(it)
+              : h('div', { style: { marginTop: 6 } },
+                  h('button', { onClick: () => { setEditingId(it.id); setEditText(it.text || ''); setNotice(''); }, style: btn(false) }, '编辑'))))
         : h(Empty, null, '还没有核心记忆。');
       else if (kind === 'summaries') body = items.length
         ? items.map((it, i) => h('details', { key: it.id, open: i === 0, style: { padding: '8px 0', borderBottom: '1px dashed ' + LINE } },
             h('summary', { style: { fontSize: 12.5, color: SUB } },
               '#' + it.id + ' · ' + it.time + ' · seq ' + it.seq + ' · ' + num(it.shadowedTokens) + ' tokens' + (it.session ? ' · ' + it.session : '')),
-            h('div', { style: { whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.85, marginTop: 8, overflowWrap: 'anywhere' } }, it.text)))
+            h('div', { style: { whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.85, marginTop: 8, overflowWrap: 'anywhere' } }, it.text),
+            editingId === it.id
+              ? editor(it)
+              : h('div', { style: { marginTop: 6 } },
+                  h('button', { onClick: () => { setEditingId(it.id); setEditText(it.text || ''); setNotice(''); }, style: btn(false) }, '编辑'))))
         : h(Empty, null, '还没有压缩摘要。DSH 下次压缩（compaction/summary）时会自动落档。');
       else {
         body = h('div', null,
@@ -189,6 +249,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10, marginBottom: 6, flexWrap: 'wrap' } },
           h('div', { style: { fontSize: 12, color: SUB } }, sub + (data ? ' · ' + num(items.length) + ' 条' : '') + (readAt ? ' · 读于 ' + readAt : '')),
           h('button', { onClick: load, style: { border: '1px solid ' + LINE, background: 'transparent', color: TXT, padding: '4px 9px', borderRadius: 8, cursor: 'pointer', fontSize: 11.5 } }, '重新读取')),
+        notice ? h('div', { style: { fontSize: 12.5, color: '#b91c1c', marginBottom: 8, lineHeight: 1.7 } }, notice) : null,
         body);
     }
 

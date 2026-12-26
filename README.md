@@ -126,7 +126,11 @@
 - 绑定四项：`kind`（summary / core）、`action`（edit / update / delete / remove）、目标 `id`、`payloadHash`；四项全对才放行
 - `payloadHash` 由服务端按收到的正文先 trim、再按上限截断（摘要 20000 字 / 核心 4000 字），取 SHA-256 小写十六进制；不接受客户端传的 hash
 - 校验不通过回 409 且不消费 token；空凭证回 400；请求体超 64 KB 回 413；跨站回 403
-- 本轮只做凭证机制本身，摘要与核心记忆的面板写入口在后续步骤接入；`memory_keeper` 工具动作不受该凭证约束
+- 新增 `POST /memory-panel/summary`：只开放 `edit`，正文以请求体为准重算 hash，通过后只写 `edited_text` 覆盖层，并在同一事务里删并重建 `summaries_fts`；原始 `summaries.text` 一字不动
+- 新增 `POST /memory-panel/core`：只开放 `update`，同样重算 hash，只改 `core.text` 并重建 `core_fts`；`tags`、`pinned`、`session_id`、`at` 全部保留，传 `tags` 直接回 400
+- 凭证在写入前消费：目标不存在（404）或写库失败（500）时，这张凭证也一并作废，需要重新确认一次
+- 面板上核心记忆和压缩摘要条目都有「编辑」按钮：保存时先取凭证再提交，改过字再保存会重新取；409 提示「确认已失效，请重新确认」，400 / 404 / 500 分别给不同提示；凭证只存在组件闭包里，不写日志、不落 localStorage
+- `memory_keeper` 工具动作不受该凭证约束，仍走旧的直通路径
 
 ## 数据
 
@@ -159,6 +163,8 @@
 | `tests/audit-transaction.test.mjs` | 写操作审计入事务：core 增改删、摘要编辑/删除失败时业务表与 FTS 均无脏数据；成功时三边同时存在 |
 | `tests/archive-summary.test.mjs` | 压缩摘要三写同事务、重复 compactionId 跳过且不留未结束事务、监听器失败回滚并留日志 |
 | `tests/confirm-token.test.mjs` | 凭证签发入口非 POST 405、跨站 403、坏 JSON 400、64 KB 413、参数校验；token 一次性、四项绑定、过期与空凭证 |
+| `tests/summary-edit-route.test.mjs` | 摘要编辑入口：只写覆盖层、原始 text 不动、FTS 换成编辑版；hash 不符/过期/重放回 409，id 不存在回 404 且凭证作废，写库失败 500 并回滚 |
+| `tests/core-edit-route.test.mjs` | 核心记忆编辑入口：正文与 core_fts 同步、tags/pinned/at/session_id 保留；hash 不符/跨 kind/重放/过期回 409，传 tags 与参数缺失回 400，id 不存在回 404 且凭证作废，写库失败 500 并回滚 |
 
 测试只用临时 dataDir，不碰真实 `~/.dsh/memorykeeper`。
 
@@ -166,7 +172,7 @@
 
 - 多角色 / 多工作区隔离（`role_id` / `workspace_id`）只在 `mem_extra` 与 `prefs` 预留，`mem_fts` 侧逻辑未启用
 - 偏好注入默认关闭，需要 `pref-on` 打开；不开则完全不进 system prompt
-- 面板写入口只覆盖偏好；核心记忆与摘要的编辑仍走 `memory_keeper` 工具
+- 面板写入口覆盖偏好审核、摘要编辑、核心记忆编辑三类；三者的写路径都要求先取一次性凭证
 - 没有向量检索、时间衰减、加密
 - `wake` 里的活跃待办依赖宿主 goals 服务，宿主没有该服务时如实标为不可用
 

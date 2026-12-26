@@ -158,3 +158,16 @@ test("摘要编辑：覆盖层写入失败时索引与业务数据一起回滚",
   assert.ok(ftsCount(dbPath, "甲乙") > 0, "回滚后索引仍是原文");
   assert.equal(ftsCount(dbPath, "癸子"), 0, "编辑版不能残留索引");
 });
+
+test("摘要编辑：id 不存在回 404，凭证同时作废", async () => {
+  const { routes, tool } = await bootHost();
+  const id = await newSummary(tool);
+  const missing = id + 1000;
+  const token = await issue(routes, { kind: "summary", action: "edit", id: missing, payload: "不该写入" });
+  const r = await post(routes, "/memory-panel/summary", JSON.stringify({ action: "edit", id: missing, text: "不该写入", token }));
+  assert.equal(r.code, 404);
+  assert.equal(r.json.ok, false);
+  // 凭证是先消费后执行，所以即使目标不存在，这张凭证也已经作废
+  const reuse = await post(routes, "/memory-panel/summary", JSON.stringify({ action: "edit", id, text: "不该写入", token }));
+  assert.equal(reuse.code, 409);
+});
