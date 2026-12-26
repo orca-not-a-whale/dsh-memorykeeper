@@ -510,22 +510,29 @@ export function apply(ctx, config) {
     const seq = Number(d.seq || ev.seq || 0) || 0;
     const at = Number(ev.time || Date.now()) || Date.now();
     const c = getDb();
-    if (compactionId) {
-      const dup = c.prepare("SELECT id FROM summaries WHERE compaction_id=?").get(compactionId);
-      if (dup) return { ok: true, skipped: true, id: dup.id, note: "这条摘要已经落过档" };
+    c.exec("BEGIN");
+    try {
+      if (compactionId) {
+        const dup = c.prepare("SELECT id FROM summaries WHERE compaction_id=?").get(compactionId);
+        if (dup) { c.exec("COMMIT"); return { ok: true, skipped: true, id: dup.id, note: "这条摘要已经落过档" }; }
+      }
+      const shadowed = Array.isArray(d.shadowedSeqs) ? d.shadowedSeqs : null;
+      const usage = d.usage ? JSON.stringify(d.usage).slice(0, 600) : null;
+      const info = c.prepare(`INSERT INTO summaries(session_id,seq,compaction_id,at,text,shadowed_seqs,shadowed_token_count,usage,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(
+        sessionId || null, seq, compactionId, at, text.slice(0, 20000),
+        shadowed ? JSON.stringify(shadowed).slice(0, 2000) : null,
+        Number(d.shadowedTokenCount) || 0, usage, Date.now());
+      const id = Number(info.lastInsertRowid);
+      const toks = tokenize(text).join(" ");
+      if (toks) c.prepare("INSERT INTO summaries_fts(tokens, summary_id) VALUES(?,?)").run(toks, id);
+      auditOrThrow("summary", { id, sessionId: sessionId || "all", seq, chars: text.length });
+      c.exec("COMMIT");
+      return { ok: true, id, chars: text.length, seq, compactionId };
+    } catch (e) {
+      try { c.exec("ROLLBACK"); } catch {}
+      throw e;
     }
-    const shadowed = Array.isArray(d.shadowedSeqs) ? d.shadowedSeqs : null;
-    const usage = d.usage ? JSON.stringify(d.usage).slice(0, 600) : null;
-    const info = c.prepare(`INSERT INTO summaries(session_id,seq,compaction_id,at,text,shadowed_seqs,shadowed_token_count,usage,created_at)
-      VALUES(?,?,?,?,?,?,?,?,?)`).run(
-      sessionId || null, seq, compactionId, at, text.slice(0, 20000),
-      shadowed ? JSON.stringify(shadowed).slice(0, 2000) : null,
-      Number(d.shadowedTokenCount) || 0, usage, Date.now());
-    const id = Number(info.lastInsertRowid);
-    const toks = tokenize(text).join(" ");
-    if (toks) c.prepare("INSERT INTO summaries_fts(tokens, summary_id) VALUES(?,?)").run(toks, id);
-    audit("summary", { id, sessionId: sessionId || "all", seq, chars: text.length });
-    return { ok: true, id, chars: text.length, seq, compactionId };
   }
 
   function registerListeners() {
@@ -540,7 +547,24 @@ export function apply(ctx, config) {
         try {
           const t = String(ev?.type || "");
           const sid = session?.id || session?.sessionId || lastSessionId || null;
-          if (t === "compaction/summary") { doArchiveSummary(ev, sid); return; }
+          if (t === "compaction/summary") {
+            // 监听器外层还有 catch 全吞，这里必须自己记日志，否则压缩摘要写失败完全无感。
+            try { doArchiveSummary(ev, sid); }
+            catch (e) {
+              const d = ev?.data || {};
+              const detail = {
+                sessionId: sid || null,
+                seq: Number(d.seq || ev?.seq || 0) || 0,
+                compactionId: d.compactionId ? String(d.compactionId) : null,
+                error: String(e?.message || e),
+              };
+              try {
+                if (ctx.logger && typeof ctx.logger.warn === "function") ctx.logger.warn("[memorykeeper] 压缩摘要落档失败，已回滚", detail);
+                else console.warn("[memorykeeper] 压缩摘要落档失败，已回滚", detail);
+              } catch {}
+            }
+            return;
+          }
           if (t === "user/message") {
             try {
               const d = ev?.data || {};
