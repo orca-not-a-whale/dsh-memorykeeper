@@ -1,4 +1,4 @@
-// dsh-memorykeeper v0.7.1 —— 「记忆管家」（2026-12-26）
+// dsh-memorykeeper v0.7.2 —— 「记忆管家」（2026-12-26）
 // 原则：原文归 DSH（session log 只追加，不复制、不改写）；本插件只做一个本地 sidecar 库：
 //   - FTS5/BM25 词面索引（引用 sessionId + seq，excerpt 用于显示）
 //   - 手动命令：status / sync / search / bring / block / snapshot / rollback / log / export / check
@@ -9,13 +9,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 export const inject = ["tools", "tokenMeter", "systemPrompt"];
 
 const SCHEMA_VERSION = 5;
-const VERSION = "0.7.1";
+const VERSION = "0.7.2";
 const STOP = new Set((
   "什么 怎么 一个 我们 你们 他们 不是 就是 这个 那个 没有 你还 记得 知道 可以 还是 现在 今天 " +
   "时候 已经 自己 觉得 因为 所以 但是 如果 然后 这样 那样 一直 有点 真的 一下 还有 说的 不了 了吗 " +
@@ -106,6 +107,44 @@ function mkBoot(tag, extra) {
   } catch {}
 }
 
+// 面板二次确认凭证：进程内内存表，5 分钟有效，一次性消费。
+// 只约束面板 HTTP 写入口；memory_keeper 工具动作仍走旧的直通路径，不受这里影响。
+export function confirmPayloadHash(text, cap = 20000) {
+  return crypto.createHash("sha256").update(String(text ?? "").trim().slice(0, cap), "utf8").digest("hex");
+}
+
+export function createConfirmTokenStore(ttlMs = 5 * 60 * 1000) {
+  const tokens = new Map();
+  const sweep = (now) => { for (const [k, v] of tokens) if (v.exp <= now) tokens.delete(k); };
+  return {
+    issue({ kind, action, id, payloadHash }) {
+      const now = Date.now();
+      sweep(now);
+      const token = crypto.randomBytes(32).toString("hex");
+      tokens.set(token, { kind, action, id: Number(id), payloadHash: String(payloadHash ?? ""), exp: now + ttlMs });
+      return { token, expiresAt: now + ttlMs };
+    },
+    consume(token, expect) {
+      const key = String(token ?? "");
+      if (!key) return { ok: false, code: 400, error: "缺少二次确认凭证" };
+      sweep(Date.now());
+      const rec = tokens.get(key);
+      if (!rec) return { ok: false, code: 409, error: "确认已失效，请重新获取" };
+      if (
+        rec.kind !== expect?.kind ||
+        rec.action !== expect?.action ||
+        rec.id !== Number(expect?.id) ||
+        rec.payloadHash !== String(expect?.payloadHash ?? "")
+      ) {
+        return { ok: false, code: 409, error: "确认信息与目标不符" };
+      }
+      tokens.delete(key);
+      return { ok: true };
+    },
+    size() { return tokens.size; },
+  };
+}
+
 export function apply(ctx, config) {
   let wsProbe = "unread";
   try {
@@ -115,6 +154,8 @@ export function apply(ctx, config) {
   mkBoot("apply", { wsProbe, configKeys: config ? Object.keys(config) : [] });
   const dataDir = (config && config.dataDir) || process.env.DSH_MEMORYKEEPER_DIR || path.join(os.homedir(), ".dsh", "memorykeeper");
   const DB_PATH = path.join(dataDir, "memorykeeper.db");
+  // 面板写入口的一次性确认凭证表（仅进程内存，不落库）
+  const confirmTokens = createConfirmTokenStore();
   const SNAP_DIR = path.join(dataDir, "snapshots");
   const EXPORT_DIR = path.join(dataDir, "exports");
   const MEMOIR_PATH = path.join(dataDir, "memoir.md");
@@ -236,6 +277,7 @@ export function apply(ctx, config) {
     getDb().prepare("INSERT INTO audit(at,actor,op,detail) VALUES(?,?,?,?)")
       .run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800));
   }
+
   // 枚举 ~/.dsh/sessions 下全部会话日志，供回填扫描
   function sessionFiles() {
     const root = path.join(os.homedir(), ".dsh", "sessions");
@@ -1530,12 +1572,47 @@ export function apply(ctx, config) {
       return reply(out?.ok === false ? 400 : 200, out);
     };
 
+    // POST /memory-panel/confirm-token —— 签发一次性二次确认凭证。
+    // 不写库，只往进程内存表插一条；所以必须是 POST，避免预取/重试把内存表刷起来。
+    // payloadHash 由服务端按收到的正文自己算，不接受客户端传 hash。
+    const CONFIRM_KINDS = new Set(["summary", "core"]);
+    const CONFIRM_ACTIONS = new Set(["edit", "delete", "update", "remove"]);
+    const sendConfirmToken = async (req, res) => {
+      const reply = (code, payload) => {
+        res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.method !== "POST") return reply(405, { ok: false, error: "这个入口只接受 POST" });
+      if (!sameOrigin(req)) return reply(403, { ok: false, error: "拒绝跨站请求" });
+
+      let body;
+      try { body = await readJsonBody(req); }
+      catch (e) { return reply(400, { ok: false, error: String(e?.message || e) }); }
+      if (body && body.__tooLarge) return reply(413, { ok: false, error: "请求体超过 64 KB" });
+
+      const kind = String(body?.kind || "");
+      const action = String(body?.action || "");
+      const id = Number(body?.id);
+      if (!CONFIRM_KINDS.has(kind)) return reply(400, { ok: false, error: "kind 必须是 " + [...CONFIRM_KINDS].join(" / ") });
+      if (!CONFIRM_ACTIONS.has(action)) return reply(400, { ok: false, error: "action 必须是 " + [...CONFIRM_ACTIONS].join(" / ") });
+      if (!Number.isInteger(id) || id <= 0) return reply(400, { ok: false, error: "这条动作需要正整数 id" });
+
+      const cap = kind === "summary" ? 20000 : 4000;
+      const payload = action === "delete" || action === "remove" ? "" : String(body?.payload ?? "");
+      if ((action === "edit" || action === "update") && !payload.trim()) {
+        return reply(400, { ok: false, error: "这个动作需要 payload 正文" });
+      }
+      const issued = confirmTokens.issue({ kind, action, id, payloadHash: confirmPayloadHash(payload, cap) });
+      return reply(200, { ok: true, token: issued.token, expiresAt: issued.expiresAt });
+    };
+
     const defs = [
       { kind: "exact", path: "/memory-panel", handler: sendHtml },
       { kind: "exact", path: "/memory-panel/", handler: sendHtml },
       { kind: "exact", path: "/memory-panel/status", handler: sendStatus },
       { kind: "exact", path: "/memory-panel/view", handler: sendView },
       { kind: "exact", path: "/memory-panel/pref", handler: sendPref },
+      { kind: "exact", path: "/memory-panel/confirm-token", handler: sendConfirmToken },
     ];
 
     const disposers = [];

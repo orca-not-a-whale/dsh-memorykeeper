@@ -119,6 +119,15 @@
 - 修复 `package.json` 的 UTF-8 BOM：BOM 会让 bundle 清单解析失败，整个 bundle 标为 missing；新增 `tests/package-manifest.test.mjs` 守住「无 BOM + 合法 JSON + 清单入口一致」。
 - `memory-panel.html` 是 v0.1–v0.4 的旧版独立只读状态页，保留为 legacy；主要交互界面是 DSH 侧边栏里的 client.js 面板，支持长期偏好审核。
 
+## v0.7.2 新增（面板二次确认凭证）
+
+- 新增 `POST /memory-panel/confirm-token`：只签发凭证，不写业务数据；GET/PUT/DELETE 一律 405
+- token 是 32 字节随机十六进制，只存进程内存，5 分钟 TTL，惰性清理，消费即删
+- 绑定四项：`kind`（summary / core）、`action`（edit / update / delete / remove）、目标 `id`、`payloadHash`；四项全对才放行
+- `payloadHash` 由服务端按收到的正文先 trim、再按上限截断（摘要 20000 字 / 核心 4000 字），取 SHA-256 小写十六进制；不接受客户端传的 hash
+- 校验不通过回 409 且不消费 token；空凭证回 400；请求体超 64 KB 回 413；跨站回 403
+- 本轮只做凭证机制本身，摘要与核心记忆的面板写入口在后续步骤接入；`memory_keeper` 工具动作不受该凭证约束
+
 ## 数据
 
 - `memorykeeper.db`：SQLite（FTS5，schema 5）
@@ -147,6 +156,9 @@
 | `tests/panel-pref-route.test.mjs` | 面板写路由：非 POST 405、坏 JSON 400 不落库、action 白名单、id 校验、64 KB 上限、候选→确认→列表变化→静音→开关闭环、确认后注入不撤回 |
 | `tests/route-bind.test.mjs` | 路由挂载：webServer 晚到也能挂上且五条各一次、宿主 inject 生命周期、永不就绪时有上限且工具仍可用、dispose 后停 |
 | `tests/package-manifest.test.mjs` | package.json 无 UTF-8 BOM、合法 JSON、bundle/client 清单入口一致 |
+| `tests/audit-transaction.test.mjs` | 写操作审计入事务：core 增改删、摘要编辑/删除失败时业务表与 FTS 均无脏数据；成功时三边同时存在 |
+| `tests/archive-summary.test.mjs` | 压缩摘要三写同事务、重复 compactionId 跳过且不留未结束事务、监听器失败回滚并留日志 |
+| `tests/confirm-token.test.mjs` | 凭证签发入口非 POST 405、跨站 403、坏 JSON 400、64 KB 413、参数校验；token 一次性、四项绑定、过期与空凭证 |
 
 测试只用临时 dataDir，不碰真实 `~/.dsh/memorykeeper`。
 

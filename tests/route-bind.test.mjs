@@ -51,9 +51,9 @@ function fakeWs(registered) {
   };
 }
 
-const PATHS = ["/memory-panel", "/memory-panel/", "/memory-panel/status", "/memory-panel/view", "/memory-panel/pref"];
+const PATHS = ["/memory-panel", "/memory-panel/", "/memory-panel/status", "/memory-panel/view", "/memory-panel/pref", "/memory-panel/confirm-token"];
 
-test("路由挂载：webServer 晚到也能挂上，五条各一次", async () => {
+test("路由挂载：webServer 晚到也能挂上，六条各一次", async () => {
   const apply = await loadApply();
   const host = makeHost();
   apply(host.ctx, { dataDir: tmpDir() });
