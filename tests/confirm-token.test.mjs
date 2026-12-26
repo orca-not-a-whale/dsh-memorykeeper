@@ -88,6 +88,12 @@ test("签发入口：kind 非法回 400", async () => {
   assert.equal(r.code, 400);
 });
 
+test("签发入口：action 非法回 400", async () => {
+  const { routes } = await bootHost();
+  const r = await post(routes, JSON.stringify({ kind: "core", action: "view", id: 1 }));
+  assert.equal(r.code, 400);
+});
+
 test("签发入口：id 非正整数回 400", async () => {
   const { routes } = await bootHost();
   const r = await post(routes, JSON.stringify({ kind: "core", action: "delete", id: 0 }));
