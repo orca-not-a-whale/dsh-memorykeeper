@@ -1643,6 +1643,44 @@ export function apply(ctx, config) {
       return reply(200, out);
     };
 
+    // POST /memory-panel/core —— 核心记忆写入口，当前只开放 update（改正文）。
+    // tags 本轮不接受修改；正文以请求体为准，按签发规则 trim + 截断后重算 hash。
+    const CORE_ACTIONS = new Set(["update"]);
+    const sendCore = async (req, res) => {
+      const reply = (code, payload) => {
+        res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.method !== "POST") return reply(405, { ok: false, error: "这个入口只接受 POST" });
+      if (!sameOrigin(req)) return reply(403, { ok: false, error: "拒绝跨站写入" });
+
+      let body;
+      try { body = await readJsonBody(req); }
+      catch (e) { return reply(400, { ok: false, error: String(e?.message || e) }); }
+      if (body && body.__tooLarge) return reply(413, { ok: false, error: "请求体超过 64 KB" });
+
+      const action = String(body?.action || "");
+      if (!CORE_ACTIONS.has(action)) return reply(400, { ok: false, error: "action 只能是 update" });
+      if (body?.tags !== undefined) return reply(400, { ok: false, error: "本轮不支持修改 tags" });
+      const id = Number(body?.id);
+      if (!Number.isInteger(id) || id <= 0) return reply(400, { ok: false, error: "这条动作需要正整数 id" });
+      const text = String(body?.text ?? "");
+      if (!text.trim()) return reply(400, { ok: false, error: "核心记忆正文是空的" });
+      const token = String(body?.token ?? "");
+      if (!token) return reply(400, { ok: false, error: "缺少二次确认凭证" });
+
+      const gate = confirmTokens.consume(token, {
+        kind: "core", action: "update", id, payloadHash: confirmPayloadHash(text, 4000),
+      });
+      if (!gate.ok) return reply(gate.code || 409, { ok: false, error: gate.error });
+
+      let out;
+      try { out = doCoreUpdate(id, text); }
+      catch (e) { return reply(500, { ok: false, error: humanizeError(e, "核心记忆编辑") }); }
+      if (out?.ok === false) return reply(404, out);
+      return reply(200, out);
+    };
+
     const defs = [
       { kind: "exact", path: "/memory-panel", handler: sendHtml },
       { kind: "exact", path: "/memory-panel/", handler: sendHtml },
@@ -1651,6 +1689,7 @@ export function apply(ctx, config) {
       { kind: "exact", path: "/memory-panel/pref", handler: sendPref },
       { kind: "exact", path: "/memory-panel/confirm-token", handler: sendConfirmToken },
       { kind: "exact", path: "/memory-panel/summary", handler: sendSummary },
+      { kind: "exact", path: "/memory-panel/core", handler: sendCore },
     ];
 
     const disposers = [];
