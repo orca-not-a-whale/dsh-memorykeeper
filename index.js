@@ -231,6 +231,11 @@ export function apply(ctx, config) {
         .run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800));
     } catch {}
   }
+  // 写操作用的审计：插入失败必须抛出，让外层事务整体回滚。只读、探针、面板拉数继续用 audit 的 best-effort 语义。
+  function auditOrThrow(op, detail) {
+    getDb().prepare("INSERT INTO audit(at,actor,op,detail) VALUES(?,?,?,?)")
+      .run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800));
+  }
   // 枚举 ~/.dsh/sessions 下全部会话日志，供回填扫描
   function sessionFiles() {
     const root = path.join(os.homedir(), ".dsh", "sessions");
@@ -585,12 +590,17 @@ export function apply(ctx, config) {
     const t = String(text || "").trim();
     if (!t) return { ok: false, error: "核心记忆正文是空的" };
     const c = getDb();
-    const info = c.prepare("INSERT INTO core(at,session_id,text,tags,pinned,updated_at) VALUES(?,?,?,?,1,?)")
-      .run(Date.now(), sessionId || null, t.slice(0, 4000), tags ? String(tags).slice(0, 200) : null, Date.now());
-    const id = Number(info.lastInsertRowid);
-    const toks = tokenize(t).join(" ");
-    if (toks) c.prepare("INSERT INTO core_fts(tokens, core_id) VALUES(?,?)").run(toks, id);
-    audit("core-add", { id, chars: t.length });
+    c.exec("BEGIN");
+    let id;
+    try {
+      const info = c.prepare("INSERT INTO core(at,session_id,text,tags,pinned,updated_at) VALUES(?,?,?,?,1,?)")
+        .run(Date.now(), sessionId || null, t.slice(0, 4000), tags ? String(tags).slice(0, 200) : null, Date.now());
+      id = Number(info.lastInsertRowid);
+      const toks = tokenize(t).join(" ");
+      if (toks) c.prepare("INSERT INTO core_fts(tokens, core_id) VALUES(?,?)").run(toks, id);
+      auditOrThrow("core-add", { id, chars: t.length });
+      c.exec("COMMIT");
+    } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
     return { ok: true, id, chars: t.length, note: "只在新会话或 wake 恢复包带入一次，不会每轮注入" };
   }
 
@@ -610,8 +620,12 @@ export function apply(ctx, config) {
     const c = getDb();
     const r = c.prepare("SELECT id FROM core WHERE id=?").get(Number(id));
     if (!r) return { ok: false, error: "没有这条核心记忆: " + id };
-    c.prepare("UPDATE core SET pinned=0, updated_at=? WHERE id=?").run(Date.now(), Number(id));
-    audit("core-remove", { id: Number(id) });
+    c.exec("BEGIN");
+    try {
+      c.prepare("UPDATE core SET pinned=0, updated_at=? WHERE id=?").run(Date.now(), Number(id));
+      auditOrThrow("core-remove", { id: Number(id) });
+      c.exec("COMMIT");
+    } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
     return { ok: true, id: Number(id), note: "已取消 pin，正文还在库里" };
   }
 
@@ -628,9 +642,9 @@ export function apply(ctx, config) {
       c.prepare("DELETE FROM core_fts WHERE core_id=?").run(Number(id));
       const toks = tokenize(t).join(" ");
       if (toks) c.prepare("INSERT INTO core_fts(tokens, core_id) VALUES(?,?)").run(toks, Number(id));
+      auditOrThrow("core-update", { id: Number(id), chars: t.length });
       c.exec("COMMIT");
     } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
-    audit("core-update", { id: Number(id), chars: t.length });
     return { ok: true, id: Number(id), chars: t.length };
   }
 
@@ -642,9 +656,9 @@ export function apply(ctx, config) {
     try {
       c.prepare("DELETE FROM core_fts WHERE core_id=?").run(Number(id));
       c.prepare("DELETE FROM core WHERE id=?").run(Number(id));
+      auditOrThrow("core-delete", { id: Number(id), hard: true });
       c.exec("COMMIT");
     } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
-    audit("core-delete", { id: Number(id), hard: true });
     return { ok: true, id: Number(id), note: "已硬删核心记忆及其 core_fts 索引；mem_fts 原文不受影响" };
   }
 
@@ -676,9 +690,9 @@ export function apply(ctx, config) {
       c.prepare("DELETE FROM summaries_fts WHERE summary_id=?").run(Number(id));
       const toks = tokenize(t).join(" ");
       if (toks) c.prepare("INSERT INTO summaries_fts(tokens, summary_id) VALUES(?,?)").run(toks, Number(id));
+      auditOrThrow("summary-edit", { id: Number(id), chars: t.length, overlay: true });
       c.exec("COMMIT");
     } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
-    audit("summary-edit", { id: Number(id), chars: t.length, overlay: true });
     return { ok: true, id: Number(id), chars: t.length, note: "编辑版走 edited_text 覆盖层，原始 summaries.text 未改动" };
   }
 
@@ -690,9 +704,9 @@ export function apply(ctx, config) {
     try {
       c.prepare("DELETE FROM summaries_fts WHERE summary_id=?").run(Number(id));
       c.prepare("DELETE FROM summaries WHERE id=?").run(Number(id));
+      auditOrThrow("summary-delete", { id: Number(id), hard: true });
       c.exec("COMMIT");
     } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
-    audit("summary-delete", { id: Number(id), hard: true });
     return { ok: true, id: Number(id), note: "已硬删摘要及其 summaries_fts 索引" };
   }
 
