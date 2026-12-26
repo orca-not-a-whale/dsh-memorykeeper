@@ -1725,7 +1725,7 @@ export function apply(ctx, config) {
     const ready = typeof ctx.get === "function" ? ctx.get("webServer") : null;
     if (ready && typeof ready.register === "function") {
       mountRoutes(ready);
-      return () => {};
+      return () => { try { routeState.dispose?.(); } catch {} };
     }
 
     let fiber = null;

@@ -46,12 +46,12 @@ function fakeWs(registered) {
     getOrigin() { return "http://127.0.0.1:4321"; },
     register(route) {
       registered.set(route.path, (registered.get(route.path) ?? 0) + 1);
-      return () => {};
+      return () => { registered.delete(route.path); };
     },
   };
 }
 
-const PATHS = ["/memory-panel", "/memory-panel/", "/memory-panel/status", "/memory-panel/view", "/memory-panel/pref", "/memory-panel/confirm-token", "/memory-panel/summary"];
+const PATHS = ["/memory-panel", "/memory-panel/", "/memory-panel/status", "/memory-panel/view", "/memory-panel/pref", "/memory-panel/confirm-token", "/memory-panel/summary", "/memory-panel/core"];
 
 test("路由挂载：webServer 晚到也能挂上，七条各一次", async () => {
   const apply = await loadApply();
@@ -111,4 +111,15 @@ test("路由挂载：永远没有 webServer —— 工具可用、有上限、di
   for (const d of host.disposers) { try { d(); } catch {} }
   await sleep(600);
   assert.equal(host.registered.size, 0, "dispose 后不应再尝试注册");
+});
+
+test("路由挂载：webServer 已就绪时加载，dispose 必须把路由全部撤掉（热重载不留残影）", async () => {
+  const apply = await loadApply();
+  const host = makeHost();
+  host.state.ws = fakeWs(host.registered);
+  apply(host.ctx, { dataDir: tmpDir() });
+
+  for (const p of PATHS) assert.equal(host.registered.get(p), 1, p + " 应注册一次");
+  for (const d of host.disposers) { try { d(); } catch {} }
+  assert.equal(host.registered.size, 0, "dispose 后旧路由必须全部撤回，否则下一次加载会 duplicate route");
 });
