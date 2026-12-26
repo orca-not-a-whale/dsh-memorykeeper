@@ -4,7 +4,7 @@
 
 仓库：https://github.com/orca-not-a-whale/dsh-memorykeeper
 
-> v0.7.0（2026-12-26）· 面板可读写偏好（审核闭环）+ 偏好注入同版本持续生效 + 旧压缩摘要回填；手动为主 + 消息驱动增量同步 + 长期偏好
+> v0.7.1（2026-12-26）· 面板可读写偏好（审核闭环）+ 晚就绪 `webServer` 等待 + BOM 修复；手动为主 + 消息驱动增量同步 + 长期偏好
 
 ## 原则
 
@@ -99,7 +99,7 @@
 - 注入文案写明「仅在本轮指令没有覆盖时参考；冲突时以本轮为准」
 - `pref-mute` 单轮静音，下一轮自动恢复
 
-## v0.7 新增（面板写入口）
+## v0.7.0 新增（面板写入口）
 
 - 面板新增「长期偏好」tab：候选/已生效分列，带确认、驳回、编辑、改范围、置顶、删除按钮，以及总开关和单轮静音
 - 写入口是 `POST /memory-panel/pref`，不是 GET；GET/PUT/DELETE 一律 405
@@ -109,6 +109,15 @@
 - 写操作全部复用内部 `doPref*` 函数，事务、`summaries_fts`、`audit` 行为与工具调用一致
 - 删除与驳回在面板上二次确认，成功后自动重读列表
 - 面板路由是精确路径，挂载前缀变化时 `fetch` 的绝对路径需要同步调整
+
+## v0.7.1 新增（webServer 晚就绪等待 + BOM 修复）
+
+- DSH 的 `webServer` 是可选服务，插件 `apply` 时可能还没有就绪。v0.7.0 在 apply 里只做一次 `ctx.get("webServer")`，拿不到就不挂载，5 条 `/memory-panel/*` 路由全部 404；`memory_keeper` 工具本身仍可用。
+- 首选 `ctx.inject(["webServer"], ...)`：服务上线时才回调 `mountRoutes`；没有 Web 的宿主永远不会回调，工具照常可用。
+- 没有 `inject` 或回调迟到时，退到有上限的退避探测：0.5s / 1s / 2s / 4s，最多 4 次，约 7.5s 后放弃；`check` 会报告「等待宿主 webServer 服务就绪 / 面板取不到数」，不静默失败。`dispose` 会清理 timer、inject fiber 和已注册路由。
+- 挂载幂等：五条路由只注册一次；`~/.dsh/mk-boot.log` 出现 `routes-ok` 且 `check.routes` 有 5 条才算接上。
+- 修复 `package.json` 的 UTF-8 BOM：BOM 会让 bundle 清单解析失败，整个 bundle 标为 missing；新增 `tests/package-manifest.test.mjs` 守住「无 BOM + 合法 JSON + 清单入口一致」。
+- `memory-panel.html` 是 v0.1–v0.4 的旧版独立只读状态页，保留为 legacy；主要交互界面是 DSH 侧边栏里的 client.js 面板，支持长期偏好审核。
 
 ## 数据
 
@@ -136,6 +145,8 @@
 | `tests/prefs.test.mjs` | 注入分节 order 3300、默认关闭、候选不生效、确认生效、驳回/编辑/改范围/置顶/删除/静音、规则采集、敏感过滤、条数预算 |
 | `tests/backfill.test.mjs` | 旧摘要回填幂等、dryRun 不写库、指定不存在会话时报错 |
 | `tests/panel-pref-route.test.mjs` | 面板写路由：非 POST 405、坏 JSON 400 不落库、action 白名单、id 校验、64 KB 上限、候选→确认→列表变化→静音→开关闭环、确认后注入不撤回 |
+| `tests/route-bind.test.mjs` | 路由挂载：webServer 晚到也能挂上且五条各一次、宿主 inject 生命周期、永不就绪时有上限且工具仍可用、dispose 后停 |
+| `tests/package-manifest.test.mjs` | package.json 无 UTF-8 BOM、合法 JSON、bundle/client 清单入口一致 |
 
 测试只用临时 dataDir，不碰真实 `~/.dsh/memorykeeper`。
 
@@ -146,6 +157,15 @@
 - 面板写入口只覆盖偏好；核心记忆与摘要的编辑仍走 `memory_keeper` 工具
 - 没有向量检索、时间衰减、加密
 - `wake` 里的活跃待办依赖宿主 goals 服务，宿主没有该服务时如实标为不可用
+
+## 排查
+
+### `plugin_manager` 里 bundle 显示 missing，工具和面板路由全没加载
+
+- 典型症状：`list_bundles` 里 `dsh-memorykeeper` 的 `availability` 是 `missing`，`error.diagnostic` 以 `Unexpected token '﻿'` 开头，随后 `memory_keeper` 是 unknown tool，`/memory-panel/*` 全部 404。
+- 原因：`package.json` 开头有 UTF-8 BOM（EF BB BF）。bundle 清单按严格 JSON 解析，BOM 会让整份 JSON 失败，**不是**插件源码或路由逻辑的问题。
+- 修复：把 `package.json` 存成 UTF-8 **无 BOM**（首字节应为 `{`，即 `0x7B`）。用 `Format-Hex package.json | Select-Object -First 1` 看前 3 字节；用 `node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'))"` 验证 JSON。
+- 改完用 `plugin_manager set_bundle` 把 `dsh-memorykeeper` 关/开一次，确认 `~/.dsh/mk-boot.log` 出现当前宿主 pid 的 `apply` / `routes-ok`，带上登录态访问 `/memory-panel/status` 应为 200。没有新日志时先确认请求打到的是 DSH Web 端口（`DSH_WEB_URL`），不要误用 ego-browser 登录扩展端口 53820 或其它本地服务端口。
 
 ## 安装
 

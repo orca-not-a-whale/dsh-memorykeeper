@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>记忆管家 · 面板</title>
+<title>记忆管家 · 旧版只读面板（legacy）</title>
 <style>
   :root{
     --bg:#f5f6f8; --card:#fff; --line:#e3e6eb; --text:#1f2329; --sub:#6b7280;
@@ -43,12 +43,14 @@
        font-size:13px;cursor:pointer;color:var(--text)}
   .btn:hover{border-color:var(--brand);color:var(--brand)}
   .hint{font-size:12px;color:var(--sub);margin-top:8px;line-height:1.7}
+  .legacy{margin:0 0 14px;padding:11px 14px;border:1px solid #f0c36d;border-radius:8px;background:#fff8e8;color:#7a4b00;font-size:13px}
   code{background:#f0f2f5;padding:1px 5px;border-radius:4px;font-size:12.5px}
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>记忆管家</h1>
+  <div class="legacy"><b>旧版只读面板（legacy）。</b> 新的交互面板在 DSH 侧边栏「记忆管家」里，支持长期偏好审核；本页仅保留为只读状态页。</div>
   <div class="meta" id="meta">正在读取…</div>
 
   <div class="grid">
@@ -92,11 +94,11 @@
 
   <div class="card" style="margin-top:14px">
     <h2>一键导出</h2>
-    <div class="hint" id="exportHint">导出请走 memory_keeper 的 export 动作，生成 JSONL 只读副本；快照 snapshot 不等于导出。面板不提供任何写操作。</div>
+    <div class="hint" id="exportHint">导出请走 memory_keeper 的 export 动作，生成 JSONL 只读副本；快照 snapshot 不等于导出。本页面板不提供任何写操作。</div>
     <div style="margin-top:10px"><button class="btn" id="refresh">重新读取</button></div>
   </div>
 
-  <div class="foot">只读面板 · 不自动注入 · 不自动切会话 · 不自动归档</div>
+  <div class="foot">旧版只读面板（legacy） · 不自动注入 · 不自动切会话 · 不自动归档</div>
 </div>
 
 <script>

@@ -1581,7 +1581,7 @@ export function apply(ctx, config) {
   const tool = {
     name: "memory_keeper",
     description:
-      "记忆管家（dsh-memorykeeper v0.7.1）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录、长期偏好（候选需人工确认，自动召回默认关闭）；面板只读浏览。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么 / 记住我的偏好」时用。",
+      "记忆管家（dsh-memorykeeper v0.7.1）。本地长期记忆 sidecar：把当前/指定 DSH 会话里的 user/assistant 文字按话题检索（SQLite FTS5/BM25），可手动带入、屏蔽、快照/回滚、只读导出；另存 DSH 压缩摘要与核心记忆、三段式回忆录、长期偏好（候选需人工确认，自动召回默认关闭）；面板可浏览并审核长期偏好。原文留在 DSH 会话日志，本插件不复制原文归档、不改会话、不自动切会话。仅在用户提到「记忆管家 / 翻旧账 / 找回以前说过什么 / 记住我的偏好」时用。",
     parameters: {
       action: { type: "string", enum: ["status", "sync", "search", "bring", "snapshot", "rollback", "block", "log", "export", "check", "guide", "core-add", "core-list", "core-remove", "core-update", "core-delete", "summary-list", "summary-add", "summary-edit", "summary-delete", "memoir-append", "memoir-draft", "memoir-read", "wake", "backfill", "pref-list", "pref-add", "pref-confirm", "pref-reject", "pref-edit", "pref-scope", "pref-pin", "pref-delete", "pref-on", "pref-mute"], required: true, description: "要做的动作" },
       query: { type: "string", description: "search 用：要搜的话题/关键词" },
