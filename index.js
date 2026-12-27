@@ -587,6 +587,13 @@ export function apply(ctx, config) {
     try {
       ctx.effect(() => on("session/event", (session, ev) => {
         try {
+          // 面板是 HTTP 取数，没有 exec.agent；热重载后如果用户还没调过
+          // memory_keeper，lastSession 会是空的。每个会话事件都顺手刷新最近会话，
+          // 这样打开面板就能直接读上下文水位，不必先手动调一次工具。
+          if (session?.id) {
+            lastSession = session;
+            lastSessionId = String(session.id);
+          }
           const t = String(ev?.type || "");
           const sid = session?.id || session?.sessionId || lastSessionId || null;
           if (t === "compaction/summary") {
