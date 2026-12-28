@@ -837,21 +837,23 @@ export function apply(ctx, config) {
         const text = summaryTextOf(o);
         if (!text) { report.skippedEmpty += 1; continue; }
         const compactionId = d.compactionId ? String(d.compactionId) : null;
-        if (compactionId) {
-          const dup = c.prepare("SELECT id FROM summaries WHERE compaction_id=?").get(compactionId);
-          if (dup) { report.skippedExisting += 1; continue; }
-        } else {
-          report.noCompactionId += 1;
-          const dup = c.prepare("SELECT id FROM summaries WHERE session_id=? AND seq=? AND IFNULL(compaction_id,'')=''")
-            .get(t.sessionId, Number(d.seq || o.seq || 0) || 0);
-          if (dup) { report.skippedExisting += 1; continue; }
-        }
-        if (dryRun) { report.inserted += 1; continue; }
         const seq = Number(d.seq || o.seq || 0) || 0;
-        const at = Number(o.time || Date.now()) || Date.now();
-        const shadowed = Array.isArray(d.shadowedSeqs) ? d.shadowedSeqs : null;
-        const usage = d.usage ? JSON.stringify(d.usage).slice(0, 600) : null;
+        const isDup = () => (compactionId
+          ? !!c.prepare("SELECT id FROM summaries WHERE compaction_id=?").get(compactionId)
+          : !!c.prepare("SELECT id FROM summaries WHERE session_id=? AND seq=? AND IFNULL(compaction_id,'')=''").get(t.sessionId, seq));
+        if (!compactionId) report.noCompactionId += 1;
+        if (dryRun) {
+          if (isDup()) { report.skippedExisting += 1; continue; }
+          report.inserted += 1; continue;
+        }
+        // 一条记录一个事务：摘要主表、summaries_fts、审计三写同生共死。
+        // 任一步失败整条回滚，不留半条摘要、孤索引，也不留对不上数据的审计行。
+        c.exec("BEGIN");
         try {
+          if (isDup()) { c.exec("COMMIT"); report.skippedExisting += 1; continue; }
+          const at = Number(o.time || Date.now()) || Date.now();
+          const shadowed = Array.isArray(d.shadowedSeqs) ? d.shadowedSeqs : null;
+          const usage = d.usage ? JSON.stringify(d.usage).slice(0, 600) : null;
           const info = c.prepare(`INSERT INTO summaries(session_id,seq,compaction_id,at,text,shadowed_seqs,shadowed_token_count,usage,created_at)
             VALUES(?,?,?,?,?,?,?,?,?)`).run(
             t.sessionId, seq, compactionId, at, text.slice(0, 20000),
@@ -860,9 +862,12 @@ export function apply(ctx, config) {
           const id = Number(info.lastInsertRowid);
           const toks = tokenize(text).join(" ");
           if (toks) c.prepare("INSERT INTO summaries_fts(tokens, summary_id) VALUES(?,?)").run(toks, id);
+          auditOrThrow("backfill-item", { id, sessionId: t.sessionId, seq, chars: text.length });
+          c.exec("COMMIT");
           report.inserted += 1;
           report.insertedIds.push(id);
         } catch (e) {
+          try { c.exec("ROLLBACK"); } catch {}
           report.errors.push(t.sessionId + " 第 " + seq + " 条写入失败: " + String(e?.message || e));
         }
       }
