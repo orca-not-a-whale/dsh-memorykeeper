@@ -64,6 +64,32 @@ async function hit(route, method, body, headers) {
   return { code: res.statusCode, json, raw: res.body };
 }
 
+// 除 list / add 外的八个动作都要一次性凭证：先签发，再拿同一份参数提交。
+const FREE_ACTIONS = ["list", "add"];
+
+async function issueToken(routes, payload) {
+  const r = await hit(routes.get("/memory-panel/confirm-token"), "POST", JSON.stringify({
+    kind: "pref",
+    action: payload.action,
+    id: payload.id,
+    text: payload.text,
+    scope: payload.scope,
+    workspaceId: payload.workspaceId,
+    pin: payload.pin,
+    enabled: payload.enabled,
+  }));
+  assert.equal(r.code, 200, "签发凭证失败: " + JSON.stringify(r.json));
+  return r.json.token;
+}
+
+async function pref(routes, payload) {
+  if (FREE_ACTIONS.includes(payload.action)) {
+    return hit(routes.get("/memory-panel/pref"), "POST", JSON.stringify(payload));
+  }
+  const token = await issueToken(routes, payload);
+  return hit(routes.get("/memory-panel/pref"), "POST", JSON.stringify(Object.assign({}, payload, { token })));
+}
+
 test("面板写路由：非 POST 一律 405", async () => {
   const { routes } = await bootWithRoutes();
   const route = routes.get("/memory-panel/pref");
@@ -120,35 +146,35 @@ test("面板写路由：完整闭环——候选→确认→列表变化→静�
   const { routes } = await bootWithRoutes();
   const route = routes.get("/memory-panel/pref");
 
-  const added = await hit(route, "POST", JSON.stringify({ action: "add", text: "以后别加注释", scope: "global" }));
+  const added = await pref(routes, { action: "add", text: "以后别加注释", scope: "global" });
   assert.equal(added.code, 200);
   assert.equal(added.json.status, "pending_review");
   const id = added.json.id;
 
-  const afterAdd = await hit(route, "POST", JSON.stringify({ action: "list" }));
+  const afterAdd = await pref(routes, { action: "list" });
   assert.equal(afterAdd.json.count, 1);
   assert.equal(afterAdd.json.items[0].status, "pending_review");
   assert.equal(afterAdd.json.enabled, false, "默认应关闭");
 
-  const confirmed = await hit(route, "POST", JSON.stringify({ action: "confirm", id }));
+  const confirmed = await pref(routes, { action: "confirm", id });
   assert.equal(confirmed.code, 200);
   assert.equal(confirmed.json.status, "active");
 
-  const afterConfirm = await hit(route, "POST", JSON.stringify({ action: "list" }));
+  const afterConfirm = await pref(routes, { action: "list" });
   assert.equal(afterConfirm.json.items[0].status, "active");
 
-  const on = await hit(route, "POST", JSON.stringify({ action: "on", enabled: true }));
+  const on = await pref(routes, { action: "on", enabled: true });
   assert.equal(on.json.enabled, true);
 
-  const mute = await hit(route, "POST", JSON.stringify({ action: "mute" }));
+  const mute = await pref(routes, { action: "mute" });
   assert.equal(mute.json.muted, true);
 
-  const listed = await hit(route, "POST", JSON.stringify({ action: "list" }));
+  const listed = await pref(routes, { action: "list" });
   assert.equal(listed.json.muteOnce, true);
 
-  const rejected = await hit(route, "POST", JSON.stringify({ action: "reject", id }));
+  const rejected = await pref(routes, { action: "reject", id });
   assert.equal(rejected.code, 200);
-  const empty = await hit(route, "POST", JSON.stringify({ action: "list" }));
+  const empty = await pref(routes, { action: "list" });
   assert.equal(empty.json.count, 0);
 });
 
@@ -157,11 +183,13 @@ test("面板写路由：确认后注入文本真的会带出来（同版本多�
   const route = routes.get("/memory-panel/pref");
   const sec = sections.find((s) => s.name === "memorykeeper:prefs");
 
-  const added = await hit(route, "POST", JSON.stringify({ action: "add", text: "以后别加注释", scope: "global" }));
+  const added = await pref(routes, { action: "add", text: "以后别加注释", scope: "global" });
   assert.equal(sec.text({ agent: { id: "sess-panel" } }), "", "候选不该生效");
 
-  await hit(route, "POST", JSON.stringify({ action: "confirm", id: added.json.id }));
-  await hit(route, "POST", JSON.stringify({ action: "on", enabled: true }));
+  const confirmed = await pref(routes, { action: "confirm", id: added.json.id });
+  assert.equal(confirmed.code, 200);
+  const turnedOn = await pref(routes, { action: "on", enabled: true });
+  assert.equal(turnedOn.code, 200);
 
   const t1 = sec.text({ agent: { id: "sess-panel" } });
   const t2 = sec.text({ agent: { id: "sess-panel" } });

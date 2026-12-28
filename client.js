@@ -278,13 +278,43 @@ window.__ModuleLoader__.load({
 
       useEffect(() => { load(); }, [load]);
 
+      // 除 list / add 外都要先取一次性凭证，再拿同一份参数提交；凭证只存在闭包里，不落任何持久存储。
+      const FREE = ['list', 'add'];
+      const issueToken = useCallback(async (payload) => {
+        const r = await fetch('/memory-panel/confirm-token', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            kind: 'pref',
+            action: payload.action,
+            id: payload.id,
+            text: payload.text,
+            scope: payload.scope,
+            workspaceId: payload.workspaceId,
+            pin: payload.pin,
+            enabled: payload.enabled,
+          }),
+        });
+        const j = await r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
+        if (!j.ok) throw new Error(j.error || ('HTTP ' + r.status));
+        return j.token;
+      }, []);
+
       const run = useCallback(async (payload) => {
         setBusy(payload.action + ':' + (payload.id == null ? '' : payload.id));
         setErr('');
-        try { await callPref(payload); await load(); }
+        try {
+          if (FREE.includes(payload.action)) {
+            await callPref(payload);
+          } else {
+            const token = await issueToken(payload);
+            await callPref(Object.assign({}, payload, { token }));
+          }
+          await load();
+        }
         catch (e) { setErr(String((e && e.message) || e)); }
         finally { setBusy(''); }
-      }, [callPref, load]);
+      }, [callPref, issueToken, load]);
 
       const items = data ? (data.items || []) : [];
       const pending = items.filter((x) => x.status === 'pending_review');

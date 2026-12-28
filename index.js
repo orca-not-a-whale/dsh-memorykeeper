@@ -113,15 +113,33 @@ export function confirmPayloadHash(text, cap = 20000) {
   return crypto.createHash("sha256").update(String(text ?? "").trim().slice(0, cap), "utf8").digest("hex");
 }
 
+// 偏好写入口里免凭证的动作：list 只读，add 只是加候选、不生效。
+export const PREF_FREE_ACTIONS = new Set(["list", "add"]);
+
+// 偏好凭证的 hash 口径：签发端和消费端都走这一个函数，避免两边算出来不一样。
+// 无参数的动作（confirm / reject / delete / mute）用空串；pin / on 必须显式传布尔，
+// 由调用方先做 typeof 校验，这里只负责归一成 "1"/"0"，不再用 !== false 兜底。
+export function prefPayloadHash(action, body) {
+  const norm = (v) => (v === true ? "1" : v === false ? "0" : "");
+  switch (action) {
+    case "pin": return norm(body?.pin);
+    case "on": return norm(body?.enabled);
+    case "edit": return String(body?.text ?? "").trim().slice(0, 400);
+    case "scope": return [String(body?.scope ?? ""), String(body?.workspaceId ?? "")].join("\u0000");
+    default: return "";
+  }
+}
+
 export function createConfirmTokenStore(ttlMs = 5 * 60 * 1000) {
   const tokens = new Map();
   const sweep = (now) => { for (const [k, v] of tokens) if (v.exp <= now) tokens.delete(k); };
+  const idOf = (v) => Number(v) || 0; // on / mute 没有目标 id，统一记 0，避免 NaN 比对恒不相等
   return {
     issue({ kind, action, id, payloadHash }) {
       const now = Date.now();
       sweep(now);
       const token = crypto.randomBytes(32).toString("hex");
-      tokens.set(token, { kind, action, id: Number(id), payloadHash: String(payloadHash ?? ""), exp: now + ttlMs });
+      tokens.set(token, { kind, action, id: idOf(id), payloadHash: String(payloadHash ?? ""), exp: now + ttlMs });
       return { token, expiresAt: now + ttlMs };
     },
     consume(token, expect) {
@@ -133,7 +151,7 @@ export function createConfirmTokenStore(ttlMs = 5 * 60 * 1000) {
       if (
         rec.kind !== expect?.kind ||
         rec.action !== expect?.action ||
-        rec.id !== Number(expect?.id) ||
+        rec.id !== idOf(expect?.id) ||
         rec.payloadHash !== String(expect?.payloadHash ?? "")
       ) {
         return { ok: false, code: 409, error: "确认信息与目标不符" };
@@ -1561,6 +1579,25 @@ export function apply(ctx, config) {
         return reply(400, { ok: false, error: "这条动作需要正整数 id" });
       }
 
+      // pin / on 必须显式给布尔：缺字段、传字符串、传 null 一律 400，不用 !== false 兜底。
+      // 校验放在消费凭证之前，避免无效请求把凭证烧掉。
+      if (action === "pin" && typeof body?.pin !== "boolean") {
+        return reply(400, { ok: false, error: "pin 动作必须显式传布尔值 pin" });
+      }
+      if (action === "on" && typeof body?.enabled !== "boolean") {
+        return reply(400, { ok: false, error: "on 动作必须显式传布尔值 enabled" });
+      }
+
+      // 除 list / add 外的八个动作都要一次性凭证；hash 口径与签发端完全一致。
+      if (!PREF_FREE_ACTIONS.has(action)) {
+        const token = String(body?.token ?? "");
+        if (!token) return reply(400, { ok: false, error: "缺少二次确认凭证" });
+        const gate = confirmTokens.consume(token, {
+          kind: "pref", action, id, payloadHash: prefPayloadHash(action, body),
+        });
+        if (!gate.ok) return reply(gate.code || 409, { ok: false, error: gate.error });
+      }
+
       let out;
       try {
         switch (action) {
@@ -1570,9 +1607,9 @@ export function apply(ctx, config) {
           case "reject": out = doPrefReject(id); break;
           case "edit": out = doPrefEdit(id, body?.text); break;
           case "scope": out = doPrefScope(id, String(body?.scope || "")); break;
-          case "pin": out = doPrefPin(id, body?.pin !== false); break;
+          case "pin": out = doPrefPin(id, body.pin); break;
           case "delete": out = doPrefDelete(id); break;
-          case "on": out = doPrefOn(body?.enabled !== false); break;
+          case "on": out = doPrefOn(body.enabled); break;
           case "mute": out = doPrefMute(); break;
         }
       } catch (e) { out = { ok: false, error: humanizeError(e, "偏好操作") }; }
@@ -1582,8 +1619,9 @@ export function apply(ctx, config) {
     // POST /memory-panel/confirm-token —— 签发一次性二次确认凭证。
     // 不写库，只往进程内存表插一条；所以必须是 POST，避免预取/重试把内存表刷起来。
     // payloadHash 由服务端按收到的正文自己算，不接受客户端传 hash。
-    const CONFIRM_KINDS = new Set(["summary", "core"]);
+    const CONFIRM_KINDS = new Set(["summary", "core", "pref"]);
     const CONFIRM_ACTIONS = new Set(["edit", "delete", "update", "remove"]);
+    const CONFIRM_PREF_ACTIONS = new Set(["confirm", "reject", "edit", "scope", "pin", "delete", "on", "mute"]);
     const sendConfirmToken = async (req, res) => {
       const reply = (code, payload) => {
         res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
@@ -1601,6 +1639,31 @@ export function apply(ctx, config) {
       const action = String(body?.action || "");
       const id = Number(body?.id);
       if (!CONFIRM_KINDS.has(kind)) return reply(400, { ok: false, error: "kind 必须是 " + [...CONFIRM_KINDS].join(" / ") });
+
+      // 偏好凭证走 prefPayloadHash，动作白名单也换成偏好那八个；摘要/核心仍走正文 hash。
+      if (kind === "pref") {
+        if (!CONFIRM_PREF_ACTIONS.has(action)) {
+          return reply(400, { ok: false, error: "pref 的 action 必须是 " + [...CONFIRM_PREF_ACTIONS].join(" / ") });
+        }
+        const needId = action !== "on" && action !== "mute";
+        if (needId && (!Number.isInteger(id) || id <= 0)) return reply(400, { ok: false, error: "这条动作需要正整数 id" });
+        if (action === "edit" && !String(body?.text ?? "").trim()) {
+          return reply(400, { ok: false, error: "这个动作需要 payload 正文" });
+        }
+        if (action === "scope" && !["global", "workspace", "session"].includes(String(body?.scope ?? ""))) {
+          return reply(400, { ok: false, error: "scope 只能是 global / workspace / session" });
+        }
+        // pin / on 必须显式给布尔：缺字段、传字符串、传 null 一律拒，避免用 !== false 兜底导致方向被猜出来。
+        if (action === "pin" && typeof body?.pin !== "boolean") {
+          return reply(400, { ok: false, error: "pin 动作必须显式传布尔值 pin" });
+        }
+        if (action === "on" && typeof body?.enabled !== "boolean") {
+          return reply(400, { ok: false, error: "on 动作必须显式传布尔值 enabled" });
+        }
+        const issuedPref = confirmTokens.issue({ kind, action, id, payloadHash: prefPayloadHash(action, body) });
+        return reply(200, { ok: true, token: issuedPref.token, expiresAt: issuedPref.expiresAt });
+      }
+
       if (!CONFIRM_ACTIONS.has(action)) return reply(400, { ok: false, error: "action 必须是 " + [...CONFIRM_ACTIONS].join(" / ") });
       if (!Number.isInteger(id) || id <= 0) return reply(400, { ok: false, error: "这条动作需要正整数 id" });
 

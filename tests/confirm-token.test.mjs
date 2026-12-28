@@ -84,7 +84,7 @@ test("签发入口：超过 64 KB 回 413", async () => {
 
 test("签发入口：kind 非法回 400", async () => {
   const { routes } = await bootHost();
-  const r = await post(routes, JSON.stringify({ kind: "pref", action: "delete", id: 1 }));
+  const r = await post(routes, JSON.stringify({ kind: "bogus", action: "delete", id: 1 }));
   assert.equal(r.code, 400);
 });
 
