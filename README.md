@@ -4,7 +4,7 @@
 
 仓库：https://github.com/orca-not-a-whale/dsh-memorykeeper
 
-> v0.7.1（2026-12-26）· 面板可读写偏好（审核闭环）+ 晚就绪 `webServer` 等待 + BOM 修复；手动为主 + 消息驱动增量同步 + 长期偏好
+> v0.7.3（2026-12-30）· 偏好写入口全部接入一次性凭证 + `on/mute` 缺 id 修复 + 摘要回填逐条事务；手动为主 + 消息驱动增量同步 + 长期偏好
 
 ## 原则
 
@@ -132,6 +132,15 @@
 - 面板上核心记忆和压缩摘要条目都有「编辑」按钮：保存时先取凭证再提交，改过字再保存会重新取；409 提示「确认已失效，请重新确认」，400 / 404 / 500 分别给不同提示；凭证只存在组件闭包里，不写日志、不落 localStorage
 - `memory_keeper` 工具动作不受该凭证约束，仍走旧的直通路径
 
+## v0.7.3 新增（偏好凭证补齐 + 回填原子化）
+
+- 偏好写入口八个动作全部要求一次性凭证：`confirm`、`reject`、`edit`、`scope`、`pin`、`on`、`mute`；`list`、`add` 免凭证（只读 / 只加候选）
+- 凭证 hash 口径写死：`pin` 绑目标布尔值（`"1"` / `"0"`），`on` 绑 `enabled`，`edit` 绑 trim 后按 400 字截断的正文，`scope` 绑归一化 scope 加可选 `workspaceId`（缺省统一空串）；服务端重算，不信客户端
+- `pin` / `on` 必须显式传布尔：缺字段、传字符串、传 `null`、传数字一律 400，不再用 `!== false` 兜底；执行端同样校验，且校验在消费凭证之前
+- 修复 `on` / `mute` 没有目标 id 时凭证比对恒不相等、永远回 409 的问题（`Number(undefined)` 的 `NaN` 比对）
+- 摘要回填逐条事务：`summaries`、`summaries_fts`、`audit` 三写同生共死；重复 `compactionId` 先 `COMMIT` 再返回；写入失败 `ROLLBACK` 并记进 `errors`，统计口径不变
+- 面板会话缓存按 `session/event` 刷新，切换会话后不再拿旧缓存
+
 ## 数据
 
 - `memorykeeper.db`：SQLite（FTS5，schema 5）
@@ -147,7 +156,7 @@
 
 ## 测试
 
-宿主 Node 24.22.3 下执行 `node --test`，覆盖：
+宿主 Node 24.22.3 下执行 `node --test`，共 17 个文件、104 条用例，覆盖：
 
 | 文件 | 覆盖 |
 |---|---|
@@ -159,12 +168,15 @@
 | `tests/backfill.test.mjs` | 旧摘要回填幂等、dryRun 不写库、指定不存在会话时报错 |
 | `tests/panel-pref-route.test.mjs` | 面板写路由：非 POST 405、坏 JSON 400 不落库、action 白名单、id 校验、64 KB 上限、候选→确认→列表变化→静音→开关闭环、确认后注入不撤回 |
 | `tests/route-bind.test.mjs` | 路由挂载：webServer 晚到也能挂上且五条各一次、宿主 inject 生命周期、永不就绪时有上限且工具仍可用、dispose 后停 |
+| `tests/context-pressure-route.test.mjs` | 面板水位：热重载后未调工具时由 session/event 自动补最近会话，水位取数正确 |
 | `tests/package-manifest.test.mjs` | package.json 无 UTF-8 BOM、合法 JSON、bundle/client 清单入口一致 |
 | `tests/audit-transaction.test.mjs` | 写操作审计入事务：core 增改删、摘要编辑/删除失败时业务表与 FTS 均无脏数据；成功时三边同时存在 |
 | `tests/archive-summary.test.mjs` | 压缩摘要三写同事务、重复 compactionId 跳过且不留未结束事务、监听器失败回滚并留日志 |
 | `tests/confirm-token.test.mjs` | 凭证签发入口非 POST 405、跨站 403、坏 JSON 400、64 KB 413、参数校验；token 一次性、四项绑定、过期与空凭证 |
 | `tests/summary-edit-route.test.mjs` | 摘要编辑入口：只写覆盖层、原始 text 不动、FTS 换成编辑版；hash 不符/过期/重放回 409，id 不存在回 404 且凭证作废，写库失败 500 并回滚 |
 | `tests/core-edit-route.test.mjs` | 核心记忆编辑入口：正文与 core_fts 同步、tags/pinned/at/session_id 保留；hash 不符/跨 kind/重放/过期回 409，传 tags 与参数缺失回 400，id 不存在回 404 且凭证作废，写库失败 500 并回滚 |
+| `tests/pref-token.test.mjs` | 偏好写入口八个动作都要求一次性凭证：缺凭证 400、重放 409、`pin`/`on` 绑目标布尔值、跨 kind 409、签发端参数校验、`on`/`mute` 无 id 也能正常消费 |
+| `tests/backfill-atomic.test.mjs` | 回填逐条事务：每条留审计、审计失败与索引失败整条回滚、部分成功不影响已提交行、dryRun 不写库也不留审计 |
 
 测试只用临时 dataDir，不碰真实 `~/.dsh/memorykeeper`。
 
