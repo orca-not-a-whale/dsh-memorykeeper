@@ -370,34 +370,49 @@ test("status 的 recentHits 不跨范围", async () => {
 });
 
 test("status 的 today / trend / lastSync 不跨范围", async () => {
-  const { tools } = await boot();
-  const sessA = { agent: { id: "s-a", session: { workspaceId: "ws-a", roleId: "r1" } } };
-  const sessB = { agent: { id: "s-b", session: { workspaceId: "ws-b", roleId: "r1" } } };
+  // sync 要从 ~/.dsh/sessions/<project>/<session>/session.v4.jsonl.zstd 取原文，
+  // 用临时 HOME 造一份，跑完删掉；真实会话目录不碰。
+  const home = makeSessionHome({ "sess-a": "甲范围关键词的消息" });
+  const prevProfile = process.env.USERPROFILE;
+  const prevHome = process.env.HOME;
+  process.env.USERPROFILE = home;
+  process.env.HOME = home;
+  try {
+    const { tools } = await boot();
+    const sessA = { agent: { id: "s-a", session: { workspaceId: "ws-a", roleId: "r1" } } };
+    const sessB = { agent: { id: "s-b", session: { workspaceId: "ws-b", roleId: "r1" } } };
 
-  // A 范围产生一条 sync 审计与一条 search 审计
-  await call(tools, { action: "sync", sessionId: "sess-a" }, sessA);
-  await call(tools, { action: "search", query: "甲范围关键词" }, sessA);
+    // A 范围产生一条 sync 审计与一条 search 审计
+    await call(tools, { action: "sync", sessionId: "sess-a" }, sessA);
+    await call(tools, { action: "search", query: "甲范围关键词" }, sessA);
 
-  const a = await call(tools, { action: "status" }, sessA);
-  const b = await call(tools, { action: "status" }, sessB);
+    const a = await call(tools, { action: "status" }, sessA);
+    const b = await call(tools, { action: "status" }, sessB);
 
-  // today 计数只算自己范围
-  assert.ok(a.today.todaySyncs >= 1, "A 范围应看到自己的 sync");
-  assert.equal(b.today.todaySyncs, 0, "B 范围不该看到 A 的 sync");
-  assert.ok(a.today.todayHits >= 1, "A 范围应看到自己的命中");
-  assert.equal(b.today.todayHits, 0, "B 范围不该看到 A 的命中");
+    // today 计数只算自己范围
+    assert.ok(a.today.todaySyncs >= 1, "A 范围应看到自己的 sync");
+    assert.equal(b.today.todaySyncs, 0, "B 范围不该看到 A 的 sync");
+    assert.ok(a.today.todayHits >= 1, "A 范围应看到自己的命中");
+    assert.equal(b.today.todayHits, 0, "B 范围不该看到 A 的命中");
 
-  // trend 只汇总自己范围
-  const aSyncs = a.trend.reduce((s, d) => s + d.syncs, 0);
-  const bSyncs = b.trend.reduce((s, d) => s + d.syncs, 0);
-  const aHits = a.trend.reduce((s, d) => s + d.hits, 0);
-  const bHits = b.trend.reduce((s, d) => s + d.hits, 0);
-  assert.ok(aSyncs >= 1, "A 的 7 日趋势应含自己的 sync");
-  assert.equal(bSyncs, 0, "B 的 7 日趋势不该含 A 的 sync");
-  assert.ok(aHits >= 1, "A 的 7 日趋势应含自己的命中");
-  assert.equal(bHits, 0, "B 的 7 日趋势不该含 A 的命中");
+    // trend 只汇总自己范围
+    const aSyncs = a.trend.reduce((s, d) => s + d.syncs, 0);
+    const bSyncs = b.trend.reduce((s, d) => s + d.syncs, 0);
+    const aHits = a.trend.reduce((s, d) => s + d.hits, 0);
+    const bHits = b.trend.reduce((s, d) => s + d.hits, 0);
+    assert.ok(aSyncs >= 1, "A 的 7 日趋势应含自己的 sync");
+    assert.equal(bSyncs, 0, "B 的 7 日趋势不该含 A 的 sync");
+    assert.ok(aHits >= 1, "A 的 7 日趋势应含自己的命中");
+    assert.equal(bHits, 0, "B 的 7 日趋势不该含 A 的命中");
 
-  // lastSync 只取自己范围最近一条
-  assert.ok(a.lastSync, "A 范围应看到自己的 lastSync");
-  assert.equal(b.lastSync, null, "B 范围不该看到 A 的 lastSync");
+    // lastSync 只取自己范围最近一条
+    assert.ok(a.lastSync, "A 范围应看到自己的 lastSync");
+    assert.equal(b.lastSync, null, "B 范围不该看到 A 的 lastSync");
+  } finally {
+    if (prevProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevProfile;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
