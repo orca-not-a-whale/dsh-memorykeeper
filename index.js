@@ -15,8 +15,8 @@ import { DatabaseSync } from "node:sqlite";
 
 export const inject = ["tools", "tokenMeter", "systemPrompt"];
 
-const SCHEMA_VERSION = 5;
-const VERSION = "0.7.2";
+const SCHEMA_VERSION = 6;
+const VERSION = "0.8.0";
 const STOP = new Set((
   "什么 怎么 一个 我们 你们 他们 不是 就是 这个 那个 没有 你还 记得 知道 可以 还是 现在 今天 " +
   "时候 已经 自己 觉得 因为 所以 但是 如果 然后 这样 那样 一直 有点 真的 一下 还有 说的 不了 了吗 " +
@@ -174,10 +174,59 @@ export function apply(ctx, config) {
   const DB_PATH = path.join(dataDir, "memorykeeper.db");
   // 面板写入口的一次性确认凭证表（仅进程内存，不落库）
   const confirmTokens = createConfirmTokenStore();
+
+  // ---- 记忆范围（v0.8 / schema 6）----
+  // 两个维度：workspace_id 是工作区/项目边界，role_id 是同一工作区里的人格边界。
+  // 缺省统一空串；显式传入必须是合法非空字符串，传错就报错，不静默兜底。
+  // 从会话对象上取不到范围时，新数据标 unscoped，默认读范围不会读到它。
+  const SCOPE_SCOPED = "scoped";
+  const SCOPE_UNSCOPED = "unscoped";
+
+  function explicitScopeValue(v, label) {
+    if (v === undefined || v === null) return undefined;
+    if (typeof v !== "string") throw new Error(label + " 必须是字符串");
+    const t = v.trim();
+    if (!t) throw new Error(label + " 不能是空串");
+    if (t.length > 128) throw new Error(label + " 太长（上限 128 字）");
+    return t;
+  }
+
+  // 会话对象上的值不保证干净，宽松处理：不是非空字符串就当作没拿到。
+  function sessionScopeValue(v) {
+    if (typeof v !== "string") return undefined;
+    const t = v.trim();
+    return t && t.length <= 128 ? t : undefined;
+  }
+
+  function resolveScope(explicitWorkspaceId, explicitRoleId, session, opts = {}) {
+    const ews = explicitScopeValue(explicitWorkspaceId, "workspaceId");
+    const erole = explicitScopeValue(explicitRoleId, "roleId");
+    const sws = sessionScopeValue(session?.workspaceId ?? session?.workspace_id);
+    const srole = sessionScopeValue(session?.roleId ?? session?.role_id);
+    const hasScope = ews !== undefined || erole !== undefined || sws !== undefined || srole !== undefined;
+    // 有会话对象却拿不到范围，说明这次是「偶发缺范围」，写入标 unscoped，不进默认读范围；
+    // 完全没有会话上下文（手动工具调用）不算偶发，照旧落默认桶。
+    const unscoped = opts.write === true && !!session && !hasScope;
+    return {
+      workspace_id: ews ?? sws ?? "",
+      role_id: erole ?? srole ?? "",
+      state: unscoped ? SCOPE_UNSCOPED : SCOPE_SCOPED,
+    };
+  }
+
+  function scopeSql(alias) {
+    return `COALESCE(${alias}.workspace_id,'')=? AND COALESCE(${alias}.role_id,'')=? AND COALESCE(${alias}.scope_state,'${SCOPE_SCOPED}')=?`;
+  }
   const SNAP_DIR = path.join(dataDir, "snapshots");
   const EXPORT_DIR = path.join(dataDir, "exports");
   const MEMOIR_PATH = path.join(dataDir, "memoir.md");
-  const MEMOIR_DRAFT_PATH = path.join(dataDir, "memoir.draft.md");
+  // 草稿按范围拆文件：workspace_id + role_id 的短哈希做后缀，A 起草不会覆盖 B。
+  // 旧的全局 memoir.draft.md 从此不再读写，留作废档。
+  function memoirDraftPath(scope) {
+    const key = String(scope?.workspace_id || "") + "\u0000" + String(scope?.role_id || "");
+    const h = crypto.createHash("sha1").update(key, "utf8").digest("hex").slice(0, 10);
+    return path.join(dataDir, `memoir.draft.${h}.md`);
+  }
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(SNAP_DIR, { recursive: true });
   fs.mkdirSync(EXPORT_DIR, { recursive: true });
@@ -242,11 +291,14 @@ export function apply(ctx, config) {
     const conn = new DatabaseSync(DB_PATH);
     const db = conn;   // 迁移期间先用局部名，全部成功后才落到模块级 dbModule
     db.exec(`CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
-      CREATE TABLE IF NOT EXISTS sessions(session_id TEXT PRIMARY KEY, last_seq INTEGER DEFAULT -1, indexed INTEGER DEFAULT 0, updated_at INTEGER);
-      CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, op TEXT, detail TEXT);
+      CREATE TABLE IF NOT EXISTS sessions(session_id TEXT PRIMARY KEY, last_seq INTEGER DEFAULT -1, indexed INTEGER DEFAULT 0, updated_at INTEGER,
+        workspace_id TEXT NOT NULL DEFAULT '', role_id TEXT NOT NULL DEFAULT '', scope_state TEXT NOT NULL DEFAULT 'scoped');
+      CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT, op TEXT, detail TEXT,
+        workspace_id TEXT NOT NULL DEFAULT '', role_id TEXT NOT NULL DEFAULT '', scope_state TEXT NOT NULL DEFAULT 'scoped');
       CREATE TABLE IF NOT EXISTS blocked(id INTEGER PRIMARY KEY, at INTEGER, note TEXT);
       CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, at INTEGER, note TEXT);
-      CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(tokens, session_id UNINDEXED, seq UNINDEXED, ts UNINDEXED, role UNINDEXED, text UNINDEXED, tokenize='unicode61');`);
+      CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(tokens, session_id UNINDEXED, seq UNINDEXED, ts UNINDEXED, role UNINDEXED, text UNINDEXED,
+        workspace_id UNINDEXED, role_id UNINDEXED, scope_state UNINDEXED, tokenize='unicode61');`);
     // v0.1 -> v0.2 升级：FTS5 虚表不支持 ADD COLUMN，所以 role_id / workspace_id
     // 不放在 mem_fts 上，单独用 meta 表存「列已预留」的事实，避免假承诺。
     // 真正的多角色字段等 v0.3 再做（要重建表 + 迁移，不能靠 ALTER）。
@@ -258,13 +310,15 @@ export function apply(ctx, config) {
     // v0.3 新增：核心记忆（pin 语义 = 新会话自动带入一次，不是"永不被压缩"）
     db.exec(`CREATE TABLE IF NOT EXISTS core(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      at INTEGER, session_id TEXT, text TEXT, tags TEXT, pinned INTEGER DEFAULT 1, updated_at INTEGER);
+      at INTEGER, session_id TEXT, text TEXT, tags TEXT, pinned INTEGER DEFAULT 1, updated_at INTEGER,
+      workspace_id TEXT NOT NULL DEFAULT '', role_id TEXT NOT NULL DEFAULT '', scope_state TEXT NOT NULL DEFAULT 'scoped');
       CREATE VIRTUAL TABLE IF NOT EXISTS core_fts USING fts5(tokens, core_id UNINDEXED, tokenize='unicode61');
       CREATE TABLE IF NOT EXISTS summaries(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       session_id TEXT, seq INTEGER, compaction_id TEXT UNIQUE, at INTEGER,
       text TEXT, shadowed_seqs TEXT, shadowed_token_count INTEGER, usage TEXT, created_at INTEGER,
-      edited_text TEXT);
+      edited_text TEXT,
+      workspace_id TEXT NOT NULL DEFAULT '', role_id TEXT NOT NULL DEFAULT '', scope_state TEXT NOT NULL DEFAULT 'scoped');
       CREATE TABLE IF NOT EXISTS prefs(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       scope TEXT NOT NULL, session_id TEXT, workspace_id TEXT,
@@ -275,25 +329,61 @@ export function apply(ctx, config) {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_prefs_unique
       ON prefs(scope, IFNULL(session_id,''), IFNULL(workspace_id,''), text);
       CREATE VIRTUAL TABLE IF NOT EXISTS summaries_fts USING fts5(tokens, summary_id UNINDEXED, tokenize='unicode61');`);
-    // v4：summaries 的 edited_text 覆盖层——编辑摘要只写覆盖层，原始 text 一字不动。
-    // 新库建表时就带这一列（与 README 一致）；老库这里补 ALTER，补不上就抛，绝不带着半套结构写版本号。
-    const cols = db.prepare("PRAGMA table_info(summaries)").all().map((x) => x.name);
-    if (!cols.includes("edited_text")) db.exec("ALTER TABLE summaries ADD COLUMN edited_text TEXT");
-    db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('schemaVersion',?)").run(String(SCHEMA_VERSION));
-    db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('appVersion',?)").run(VERSION);
+    // schema 5 -> 6：记忆范围两维（workspace_id / role_id），外加 scope_state 区分「有范围」和「没拿到范围」。
+    // fts5 虚表不能 ADD COLUMN，只能建新表回填再改名；普通表直接加列，历史行用 DEFAULT 落默认范围。
+    db.exec("BEGIN");
+    try {
+      const addCol = (table, ddl) => {
+        const names = db.prepare(`PRAGMA table_info(${table})`).all().map((x) => x.name);
+        const col = ddl.split(/\s+/)[0];
+        if (!names.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+      };
+      addCol("summaries", "edited_text TEXT");
+      addCol("summaries", "workspace_id TEXT NOT NULL DEFAULT ''");
+      addCol("summaries", "role_id TEXT NOT NULL DEFAULT ''");
+      addCol("summaries", "scope_state TEXT NOT NULL DEFAULT 'scoped'");
+      addCol("core", "workspace_id TEXT NOT NULL DEFAULT ''");
+      addCol("core", "role_id TEXT NOT NULL DEFAULT ''");
+      addCol("core", "scope_state TEXT NOT NULL DEFAULT 'scoped'");
+      addCol("sessions", "workspace_id TEXT NOT NULL DEFAULT ''");
+      addCol("sessions", "role_id TEXT NOT NULL DEFAULT ''");
+      addCol("sessions", "scope_state TEXT NOT NULL DEFAULT 'scoped'");
+      addCol("audit", "workspace_id TEXT NOT NULL DEFAULT ''");
+      addCol("audit", "role_id TEXT NOT NULL DEFAULT ''");
+      addCol("audit", "scope_state TEXT NOT NULL DEFAULT 'scoped'");
+
+      const memCols = db.prepare("PRAGMA table_info(mem_fts)").all().map((x) => x.name);
+      if (!memCols.includes("workspace_id")) {
+        db.exec(`CREATE VIRTUAL TABLE mem_fts_v6 USING fts5(tokens, session_id UNINDEXED, seq UNINDEXED, ts UNINDEXED, role UNINDEXED, text UNINDEXED,
+            workspace_id UNINDEXED, role_id UNINDEXED, scope_state UNINDEXED, tokenize='unicode61');
+          INSERT INTO mem_fts_v6(tokens, session_id, seq, ts, role, text, workspace_id, role_id, scope_state)
+            SELECT tokens, session_id, seq, ts, role, text, '', '', 'scoped' FROM mem_fts;
+          DROP TABLE mem_fts;
+          ALTER TABLE mem_fts_v6 RENAME TO mem_fts;`);
+      }
+      db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('schemaVersion',?)").run(String(SCHEMA_VERSION));
+      db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES('appVersion',?)").run(VERSION);
+      db.exec("COMMIT");
+    } catch (e) {
+      try { db.exec("ROLLBACK"); } catch {}
+      throw e;
+    }
     dbModule = conn;
     return dbModule;
   }
-  function audit(op, detail) {
+  // 审计行也带范围：今日计数 / 趋势要靠这三列按范围统计，不带就只能是全局读数。
+  function audit(op, detail, scope) {
     try {
-      getDb().prepare("INSERT INTO audit(at,actor,op,detail) VALUES(?,?,?,?)")
-        .run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800));
+      getDb().prepare("INSERT INTO audit(at,actor,op,detail,workspace_id,role_id,scope_state) VALUES(?,?,?,?,?,?,?)")
+        .run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800),
+          scope?.workspace_id ?? "", scope?.role_id ?? "", scope?.state ?? SCOPE_SCOPED);
     } catch {}
   }
   // 写操作用的审计：插入失败必须抛出，让外层事务整体回滚。只读、探针、面板拉数继续用 audit 的 best-effort 语义。
-  function auditOrThrow(op, detail) {
-    getDb().prepare("INSERT INTO audit(at,actor,op,detail) VALUES(?,?,?,?)")
-      .run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800));
+  function auditOrThrow(op, detail, scope) {
+    getDb().prepare("INSERT INTO audit(at,actor,op,detail,workspace_id,role_id,scope_state) VALUES(?,?,?,?,?,?,?)")
+      .run(Date.now(), "memorykeeper", op, JSON.stringify(detail ?? {}).slice(0, 800),
+        scope?.workspace_id ?? "", scope?.role_id ?? "", scope?.state ?? SCOPE_SCOPED);
   }
 
   // 枚举 ~/.dsh/sessions 下全部会话日志，供回填扫描
@@ -367,12 +457,15 @@ export function apply(ctx, config) {
   }
 
   // v0.2 数据口径：今日新增（按 audit 里今天 sync 的 added 累加）、今日命中（按 audit 里今天的 search/bring 累加）
-  function doToday() {
+  function doToday(scope) {
     const c = getDb();
     const from = todayStart();
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     let todayAdded = 0, todayHits = 0, todaySyncs = 0;
     try {
-      for (const r of c.prepare("SELECT op, detail FROM audit WHERE at >= ?").all(from)) {
+      for (const r of c.prepare(`SELECT op, detail FROM audit WHERE at >= ?
+          AND COALESCE(workspace_id,'')=? AND COALESCE(role_id,'')=? AND COALESCE(scope_state,'scoped')=?`)
+        .all(from, sc.workspace_id, sc.role_id, sc.state)) {
         let d = {}; try { d = JSON.parse(r.detail || "{}"); } catch {}
         if (d.test === true) continue; // 测试调用不算今日真实命中
         if (r.op === "sync") { todaySyncs += 1; todayAdded += Number(d.added) || 0; }
@@ -384,8 +477,9 @@ export function apply(ctx, config) {
   }
 
   // 近 7 日（本地日）新增 / 命中，数据来自 audit；没有记录的日子就是 0。
-  function doTrend() {
+  function doTrend(scope) {
     const c = getDb();
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const n = 7;
     const d = new Date(); d.setHours(0, 0, 0, 0);
     const days = [];
@@ -396,7 +490,9 @@ export function apply(ctx, config) {
       days.push(row); map.set(key, row);
     }
     try {
-      for (const r of c.prepare("SELECT at, op, detail FROM audit WHERE at >= ?").all(d.getTime() - (n - 1) * 86400000)) {
+      for (const r of c.prepare(`SELECT at, op, detail FROM audit WHERE at >= ?
+          AND COALESCE(workspace_id,'')=? AND COALESCE(role_id,'')=? AND COALESCE(scope_state,'scoped')=?`)
+        .all(d.getTime() - (n - 1) * 86400000, sc.workspace_id, sc.role_id, sc.state)) {
         const e = map.get(localDateAt(r.at)); if (!e) continue;
         let x = {}; try { x = JSON.parse(r.detail || "{}"); } catch {}
         if (x.test === true) continue;
@@ -419,22 +515,27 @@ export function apply(ctx, config) {
     return healthCache;
   }
 
-  function doStatus(sessionId, session) {
+  function doStatus(sessionId, session, scope) {
+    const sc = scope || resolveScope(undefined, undefined, session || lastSession);
     const c = getDb();
-    const indexed = Number(c.prepare("SELECT count(*) AS n FROM mem_fts").get().n);
-    const sessions = Number(c.prepare("SELECT count(*) AS n FROM sessions").get().n);
-    const blocked = Number(c.prepare("SELECT count(*) AS n FROM blocked").get().n);
+    const scopeArgs = [sc.workspace_id, sc.role_id, sc.state];
+    const indexed = Number(c.prepare(`SELECT count(*) AS n FROM mem_fts WHERE ${scopeSql("mem_fts", sc)}`).get(...scopeArgs).n);
+    const sessions = Number(c.prepare(`SELECT count(*) AS n FROM sessions WHERE ${scopeSql("sessions", sc)}`).get(...scopeArgs).n);
+    // blocked 表本身没有范围列，靠 id join 回 mem_fts 才能按范围数：屏蔽是挂在具体记忆行上的。
+    const blocked = Number(c.prepare(`SELECT count(*) AS n FROM blocked b JOIN mem_fts m ON m.rowid=b.id
+      WHERE ${scopeSql("m")}`).get(...scopeArgs).n);
     const snaps = Number(c.prepare("SELECT count(*) AS n FROM snapshots").get().n);
     let lastSync = null;
     try {
-      const r = c.prepare("SELECT at, detail FROM audit WHERE op='sync' ORDER BY id DESC LIMIT 1").get();
+      const r = c.prepare(`SELECT at, detail FROM audit WHERE op='sync' AND ${scopeSql("audit", sc)} ORDER BY id DESC LIMIT 1`)
+        .get(...scopeArgs);
       if (r) { let x = {}; try { x = JSON.parse(r.detail || "{}"); } catch {} lastSync = { at: r.at, added: x.added ?? null, total: x.total ?? null, ms: typeof x.ms === "number" ? x.ms : null }; }
     } catch {}
-    const today = doToday();
+    const today = doToday(sc);
     if (today.todayAdded > indexed) today.todayAdded = indexed;
     let recentHits = [];
     try {
-      for (const r of c.prepare("SELECT at, detail FROM audit WHERE op='search' ORDER BY id DESC LIMIT 30").all()) {
+      for (const r of c.prepare(`SELECT at, detail FROM audit WHERE op='search' AND ${scopeSql("audit", sc)} ORDER BY id DESC LIMIT 30`).all(...scopeArgs)) {
         let x = {}; try { x = JSON.parse(r.detail || "{}"); } catch {}
         if (x.test === true) continue;
         recentHits.push({ at: r.at, query: String(x.query || ""), hits: Number(x.hits) || 0 });
@@ -442,14 +543,14 @@ export function apply(ctx, config) {
       }
     } catch {}
     let sessionList = [];
-    try { sessionList = c.prepare("SELECT session_id, indexed, last_seq, updated_at FROM sessions ORDER BY indexed DESC, updated_at DESC").all().map((r) => ({ id: shortSession(r.session_id), sessionId: r.session_id, indexed: Number(r.indexed) || 0, lastSeq: Number(r.last_seq) || 0, updatedAt: r.updated_at || 0 })); } catch {}
+    try { sessionList = c.prepare(`SELECT session_id, indexed, last_seq, updated_at FROM sessions WHERE ${scopeSql("sessions", sc)} ORDER BY indexed DESC, updated_at DESC`).all(...scopeArgs).map((r) => ({ id: shortSession(r.session_id), sessionId: r.session_id, indexed: Number(r.indexed) || 0, lastSeq: Number(r.last_seq) || 0, updatedAt: r.updated_at || 0 })); } catch {}
     let dbBytes = null, snapBytes = 0;
     try { dbBytes = fs.statSync(DB_PATH).size; } catch {}
     try { for (const f of fs.readdirSync(SNAP_DIR)) { if (f.endsWith(".db")) { try { snapBytes += fs.statSync(path.join(SNAP_DIR, f)).size; } catch {} } } } catch {}
     let cur = null;
     if (sessionId) { try { cur = c.prepare("SELECT * FROM sessions WHERE session_id=?").get(sessionId) || null; } catch {} }
-    const summaries = Number(c.prepare("SELECT count(*) AS n FROM summaries").get().n);
-    const cores = Number(c.prepare("SELECT count(*) AS n FROM core WHERE pinned=1").get().n);
+    const summaries = Number(c.prepare(`SELECT count(*) AS n FROM summaries WHERE ${scopeSql("summaries", sc)}`).get(...scopeArgs).n);
+    const cores = Number(c.prepare(`SELECT count(*) AS n FROM core WHERE pinned=1 AND ${scopeSql("core", sc)}`).get(...scopeArgs).n);
     const prefInfo = { enabled: prefState.enabled, active: 0, pending: 0 };
     try {
       for (const r of c.prepare("SELECT status, count(*) AS n FROM prefs GROUP BY status").all()) {
@@ -458,11 +559,11 @@ export function apply(ctx, config) {
       }
     } catch {}
     return {
-      ok: true, version: VERSION, schemaVersion: SCHEMA_VERSION, db: DB_PATH,
+      ok: true, version: VERSION, schemaVersion: SCHEMA_VERSION, db: DB_PATH, scope: sc,
       indexed, sessions, blocked, snapshots: snaps, summaries, cores,
       today,
       currentSession: sessionId || null, currentSessionState: cur, lastSync,
-      recentHits, sessionList, trend: doTrend(),
+      recentHits, sessionList, trend: doTrend(sc),
       storage: { dbBytes, snapBytes },
       health: getHealth(c),
       pressure: doPressure(session),
@@ -472,8 +573,9 @@ export function apply(ctx, config) {
     };
   }
 
-  function doSync(sessionId, dryRun, quiet) {
+  function doSync(sessionId, dryRun, quiet, scope) {
     if (!sessionId) return { ok: false, error: "sync 需要 sessionId（一般用当前会话）" };
+    const sc = scope || resolveScope(undefined, undefined, lastSession, { write: true });
     const t0 = Date.now();
     const all = readEntries(sessionId);
     if (all === null) return { ok: false, error: "找不到会话文件: " + sessionId };
@@ -490,32 +592,37 @@ export function apply(ctx, config) {
       };
     }
     let added = 0;
-    const ins = c.prepare("INSERT INTO mem_fts(tokens, session_id, seq, ts, role, text) VALUES(?,?,?,?,?,?)");
+    const ins = c.prepare("INSERT INTO mem_fts(tokens, session_id, seq, ts, role, text, workspace_id, role_id, scope_state) VALUES(?,?,?,?,?,?,?,?,?)");
     c.exec("BEGIN");
     try {
       for (const m of fresh) {
         const toks = tokenize(m.text).join(" ");
         if (!toks) continue;
-        ins.run(toks, sessionId, m.seq, m.ts, m.role, m.text.slice(0, 1200));
+        ins.run(toks, sessionId, m.seq, m.ts, m.role, m.text.slice(0, 1200), sc.workspace_id, sc.role_id, sc.state);
         added++;
       }
       const maxSeq = all.length ? Math.max(...all.map((m) => m.seq)) : lastSeq;
       // 计数不复用「上次的 indexed + added」——用 mem_fts 的真实条数重算，避免删行/重建后计数与表脱节。
       const actualIndexed = Number(c.prepare("SELECT count(*) AS n FROM mem_fts WHERE session_id=?").get(sessionId).n);
-      c.prepare(`INSERT INTO sessions(session_id,last_seq,indexed,updated_at) VALUES(?,?,?,?)
-        ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, indexed=excluded.indexed, updated_at=excluded.updated_at`)
-        .run(sessionId, maxSeq, actualIndexed, Date.now());
+      c.prepare(`INSERT INTO sessions(session_id,last_seq,indexed,updated_at,workspace_id,role_id,scope_state) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(session_id) DO UPDATE SET
+          last_seq=excluded.last_seq, indexed=excluded.indexed, updated_at=excluded.updated_at,
+          workspace_id=CASE WHEN excluded.scope_state='scoped' THEN excluded.workspace_id ELSE sessions.workspace_id END,
+          role_id=CASE WHEN excluded.scope_state='scoped' THEN excluded.role_id ELSE sessions.role_id END,
+          scope_state=CASE WHEN excluded.scope_state='scoped' THEN excluded.scope_state ELSE sessions.scope_state END`)
+        .run(sessionId, maxSeq, actualIndexed, Date.now(), sc.workspace_id, sc.role_id, sc.state);
       c.exec("COMMIT");
     } catch (e) { try { c.exec("ROLLBACK"); } catch {} throw e; }
     const durationMs = Date.now() - t0;
     // 自动 sync 只在有新消息入库时写审计；写审计才有今日新增 / 今日同步。
     if (!quiet || added > 0) audit("sync", quiet
-      ? { sessionId, added, total: all.length, ms: durationMs, auto: true }
-      : { sessionId, added, total: all.length, ms: durationMs });
+      ? { sessionId, added, total: all.length, ms: durationMs, auto: true, workspaceId: sc.workspace_id || null, roleId: sc.role_id || null, scope: sc.state }
+      : { sessionId, added, total: all.length, ms: durationMs, workspaceId: sc.workspace_id || null, roleId: sc.role_id || null, scope: sc.state }, sc);
     return { ok: true, sessionId, added, totalTextMessages: all.length, ms: durationMs, lastSeq: all.length ? Math.max(...all.map((m) => m.seq)) : lastSeq };
   }
 
-  function doSearch(query, k) {
+  function doSearch(query, k, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const toks = [...new Set(tokenize(query))].filter((t) => t.length >= 2 && !STOP.has(t)).slice(0, 30);
     if (!toks.length) return { ok: true, hits: [], note: "没有可检索的词（都是虚词？）" };
     const match = toks.map((t) => '"' + t.replace(/"/g, "") + '"').join(" OR ");
@@ -524,28 +631,42 @@ export function apply(ctx, config) {
     try {
       rows = c.prepare(`SELECT rowid AS id, session_id, seq, ts, role, text, bm25(mem_fts) AS rank
         FROM mem_fts WHERE mem_fts MATCH ? AND rowid NOT IN (SELECT id FROM blocked)
-        ORDER BY rank LIMIT ?`).all(match, Math.max(1, Math.min(20, Number(k) || 5)));
+          AND COALESCE(workspace_id,'')=? AND COALESCE(role_id,'')=? AND COALESCE(scope_state,'scoped')=?
+        ORDER BY rank LIMIT ?`).all(match, sc.workspace_id, sc.role_id, sc.state, Math.max(1, Math.min(20, Number(k) || 5)));
     } catch (e) { return { ok: false, error: humanizeError(e, "检索") }; }
     const hits = rows.map((r) => ({
       id: r.id, session: shortSession(r.session_id), seq: r.seq, date: shortTime(r.ts), role: r.role,
       score: Math.round(-Number(r.rank) * 1000) / 1000, text: String(r.text || "").slice(0, 220),
     }));
-    audit("search", { query: String(query).slice(0, 80), hits: hits.length, ids: hits.map((h) => h.id) });
-    return { ok: true, query, hits };
+    audit("search", { query: String(query).slice(0, 80), hits: hits.length, ids: hits.map((h) => h.id), scope: sc.state, workspaceId: sc.workspace_id || null }, sc);
+    return { ok: true, query, hits, scope: sc };
   }
 
-  function doBring(id) {
+  function doBring(id, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const c = getDb();
-    const r = c.prepare("SELECT rowid AS id, session_id, seq, ts, role, text FROM mem_fts WHERE rowid=?").get(Number(id));
-    if (!r) return { ok: false, error: "没有这条记忆: " + id };
+    const r = c.prepare(`SELECT rowid AS id, session_id, seq, ts, role, text,
+        COALESCE(workspace_id,'') AS ws, COALESCE(role_id,'') AS rid, COALESCE(scope_state,'scoped') AS st
+      FROM mem_fts WHERE rowid=?`).get(Number(id));
+    // 跨范围一律按「不存在」回，避免用错误码探出别处有没有这条记忆。
+    if (!r || r.ws !== sc.workspace_id || r.rid !== sc.role_id || r.st !== sc.state) {
+      return { ok: false, error: "没有这条记忆: " + id };
+    }
     const b = c.prepare("SELECT 1 AS x FROM blocked WHERE id=?").get(Number(id));
-    audit("bring", { id: Number(id), hits: 1 });
+    audit("bring", { id: Number(id), hits: 1 }, sc);
     return { ok: true, id: r.id, session: shortSession(r.session_id), seq: r.seq, date: shortTime(r.ts), role: r.role, blocked: !!b, text: String(r.text || "").slice(0, 1500) };
   }
 
-  function doBlock(id, note) {
-    getDb().prepare("INSERT OR REPLACE INTO blocked(id,at,note) VALUES(?,?,?)").run(Number(id), Date.now(), String(note || "").slice(0, 120));
-    audit("block", { id: Number(id), note: String(note || "").slice(0, 120) });
+  // 屏蔽按 id 生效，跨范围一律按「不存在」处理，避免用它探别处有没有这条记忆。
+  function doBlock(id, note, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
+    const c = getDb();
+    const r = c.prepare(`SELECT rowid AS id FROM mem_fts WHERE rowid=?
+        AND COALESCE(workspace_id,'')=? AND COALESCE(role_id,'')=? AND COALESCE(scope_state,'scoped')=?`)
+      .get(Number(id), sc.workspace_id, sc.role_id, sc.state);
+    if (!r) return { ok: false, error: "没有这条记忆: " + id };
+    c.prepare("INSERT OR REPLACE INTO blocked(id,at,note) VALUES(?,?,?)").run(Number(id), Date.now(), String(note || "").slice(0, 120));
+    audit("block", { id: Number(id), note: String(note || "").slice(0, 120) }, sc);
     return { ok: true, blocked: Number(id) };
   }
 
@@ -562,9 +683,10 @@ export function apply(ctx, config) {
     return "";
   }
 
-  function doArchiveSummary(ev, sessionId) {
+  function doArchiveSummary(ev, sessionId, scope) {
     const text = summaryTextOf(ev);
     if (!text) return { ok: false, error: "这条 compaction/summary 没有正文，跳过" };
+    const sc = scope || resolveScope(undefined, undefined, lastSession, { write: true });
     const d = ev.data || {};
     const compactionId = d.compactionId ? String(d.compactionId) : null;
     const seq = Number(d.seq || ev.seq || 0) || 0;
@@ -578,11 +700,11 @@ export function apply(ctx, config) {
       }
       const shadowed = Array.isArray(d.shadowedSeqs) ? d.shadowedSeqs : null;
       const usage = d.usage ? JSON.stringify(d.usage).slice(0, 600) : null;
-      const info = c.prepare(`INSERT INTO summaries(session_id,seq,compaction_id,at,text,shadowed_seqs,shadowed_token_count,usage,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?)`).run(
+      const info = c.prepare(`INSERT INTO summaries(session_id,seq,compaction_id,at,text,shadowed_seqs,shadowed_token_count,usage,created_at,workspace_id,role_id,scope_state)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         sessionId || null, seq, compactionId, at, text.slice(0, 20000),
         shadowed ? JSON.stringify(shadowed).slice(0, 2000) : null,
-        Number(d.shadowedTokenCount) || 0, usage, Date.now());
+        Number(d.shadowedTokenCount) || 0, usage, Date.now(), sc.workspace_id, sc.role_id, sc.state);
       const id = Number(info.lastInsertRowid);
       const toks = tokenize(text).join(" ");
       if (toks) c.prepare("INSERT INTO summaries_fts(tokens, summary_id) VALUES(?,?)").run(toks, id);
@@ -638,10 +760,10 @@ export function apply(ctx, config) {
               const txt = textOfBlocks(d.content ?? d.message?.content ?? d.message ?? ev?.text);
               capturePrefs(txt, sid, ev?.workspaceId || d.workspaceId || null);
             } catch {}
-            scheduleAutoSync(sid);
+            scheduleAutoSync(sid, session);
             return;
           }
-          if (t === "assistant/message") scheduleAutoSync(sid);
+          if (t === "assistant/message") scheduleAutoSync(sid, session);
         } catch {}
       }));
       listeners.ok = true;
@@ -660,15 +782,18 @@ export function apply(ctx, config) {
   const autoSyncLastAt = new Map();
   const AUTO_SYNC_MIN_MS = Number(config?.autoSyncMs) || 30000;
 
-  function scheduleAutoSync(sid) {
+  // scope 必须在入口就用「这条事件所属的 session」钉死再传下去：
+  // 定时器是异步回调，到点时的 lastSession 可能已经是别的会话，回落到它就会把 A 的消息写进 B 的范围。
+  function scheduleAutoSync(sid, session) {
     if (!sid) return;
     if (config && config.autoSync === false) return;
     if (autoSyncTimers.has(sid)) return; // 已在等节流窗口，同一 session 的新消息会合并进同一批
+    const sc = resolveScope(undefined, undefined, session, { write: true });
     const last = autoSyncLastAt.get(sid) || 0;
     const wait = Math.max(0, last + AUTO_SYNC_MIN_MS - Date.now());
     const timer = setTimeout(() => {
       autoSyncTimers.delete(sid);
-      try { doSync(sid, false, true); } catch {}
+      try { doSync(sid, false, true, sc); } catch {}
       autoSyncLastAt.set(sid, Date.now());
     }, wait);
     autoSyncTimers.set(sid, timer);
@@ -677,15 +802,16 @@ export function apply(ctx, config) {
 
   // ---- v0.3 ②：核心记忆 ----
   // pin 的语义按你定的：新会话/wake 恢复包带入一次，不是"永不被压缩"——压缩归 DSH 管。
-  function doCoreAdd(text, tags, sessionId) {
+  function doCoreAdd(text, tags, sessionId, scope) {
     const t = String(text || "").trim();
     if (!t) return { ok: false, error: "核心记忆正文是空的" };
+    const sc = scope || resolveScope(undefined, undefined, lastSession, { write: true });
     const c = getDb();
     c.exec("BEGIN");
     let id;
     try {
-      const info = c.prepare("INSERT INTO core(at,session_id,text,tags,pinned,updated_at) VALUES(?,?,?,?,1,?)")
-        .run(Date.now(), sessionId || null, t.slice(0, 4000), tags ? String(tags).slice(0, 200) : null, Date.now());
+      const info = c.prepare("INSERT INTO core(at,session_id,text,tags,pinned,updated_at,workspace_id,role_id,scope_state) VALUES(?,?,?,?,1,?,?,?,?)")
+        .run(Date.now(), sessionId || null, t.slice(0, 4000), tags ? String(tags).slice(0, 200) : null, Date.now(), sc.workspace_id, sc.role_id, sc.state);
       id = Number(info.lastInsertRowid);
       const toks = tokenize(t).join(" ");
       if (toks) c.prepare("INSERT INTO core_fts(tokens, core_id) VALUES(?,?)").run(toks, id);
@@ -695,9 +821,10 @@ export function apply(ctx, config) {
     return { ok: true, id, chars: t.length, note: "只在新会话或 wake 恢复包带入一次，不会每轮注入" };
   }
 
-  function doCoreList(k) {
-    const rows = getDb().prepare("SELECT id,at,session_id,text,tags FROM core WHERE pinned=1 ORDER BY at DESC LIMIT ?")
-      .all(Math.max(1, Math.min(50, Number(k) || 20)));
+  function doCoreList(k, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
+    const rows = getDb().prepare(`SELECT id,at,session_id,text,tags FROM core WHERE pinned=1 AND ${scopeSql("core")} ORDER BY at DESC LIMIT ?`)
+      .all(sc.workspace_id, sc.role_id, sc.state, Math.max(1, Math.min(50, Number(k) || 20)));
     return {
       ok: true, count: rows.length,
       items: rows.map((r) => ({
@@ -707,9 +834,12 @@ export function apply(ctx, config) {
     };
   }
 
-  function doCoreRemove(id) {
+  function doCoreRemove(id, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const c = getDb();
-    const r = c.prepare("SELECT id FROM core WHERE id=?").get(Number(id));
+    // 跨范围 id 一律按「不存在」回，不能让人用错误码探出别处有没有这条记忆。
+    const r = c.prepare(`SELECT id FROM core WHERE id=? AND ${scopeSql("core")}`)
+      .get(Number(id), sc.workspace_id, sc.role_id, sc.state);
     if (!r) return { ok: false, error: "没有这条核心记忆: " + id };
     c.exec("BEGIN");
     try {
@@ -720,11 +850,13 @@ export function apply(ctx, config) {
     return { ok: true, id: Number(id), note: "已取消 pin，正文还在库里" };
   }
 
-  function doCoreUpdate(id, text, tags) {
+  function doCoreUpdate(id, text, tags, scope) {
     const t = String(text || "").trim();
     if (!t) return { ok: false, error: "核心记忆正文是空的" };
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const c = getDb();
-    const r = c.prepare("SELECT id FROM core WHERE id=?").get(Number(id));
+    const r = c.prepare(`SELECT id FROM core WHERE id=? AND ${scopeSql("core")}`)
+      .get(Number(id), sc.workspace_id, sc.role_id, sc.state);
     if (!r) return { ok: false, error: "没有这条核心记忆: " + id };
     c.exec("BEGIN");
     try {
@@ -739,9 +871,11 @@ export function apply(ctx, config) {
     return { ok: true, id: Number(id), chars: t.length };
   }
 
-  function doCoreDelete(id) {
+  function doCoreDelete(id, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const c = getDb();
-    const r = c.prepare("SELECT id FROM core WHERE id=?").get(Number(id));
+    const r = c.prepare(`SELECT id FROM core WHERE id=? AND ${scopeSql("core")}`)
+      .get(Number(id), sc.workspace_id, sc.role_id, sc.state);
     if (!r) return { ok: false, error: "没有这条核心记忆: " + id };
     c.exec("BEGIN");
     try {
@@ -753,11 +887,14 @@ export function apply(ctx, config) {
     return { ok: true, id: Number(id), note: "已硬删核心记忆及其 core_fts 索引；mem_fts 原文不受影响" };
   }
 
-  function doSummaryList(sessionId, k) {
+  function doSummaryList(sessionId, k, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const c = getDb();
     const rows = sessionId
-      ? c.prepare("SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text,shadowed_token_count FROM summaries WHERE session_id=? ORDER BY at DESC LIMIT ?").all(sessionId, Math.max(1, Math.min(50, Number(k) || 10)))
-      : c.prepare("SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text,shadowed_token_count FROM summaries ORDER BY at DESC LIMIT ?").all(Math.max(1, Math.min(50, Number(k) || 10)));
+      ? c.prepare(`SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text,shadowed_token_count FROM summaries
+          WHERE session_id=? AND ${scopeSql("summaries")} ORDER BY at DESC LIMIT ?`).all(sessionId, sc.workspace_id, sc.role_id, sc.state, Math.max(1, Math.min(50, Number(k) || 10)))
+      : c.prepare(`SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text,shadowed_token_count FROM summaries
+          WHERE ${scopeSql("summaries")} ORDER BY at DESC LIMIT ?`).all(sc.workspace_id, sc.role_id, sc.state, Math.max(1, Math.min(50, Number(k) || 10)));
     return {
       ok: true, count: rows.length,
       items: rows.map((r) => ({
@@ -769,11 +906,13 @@ export function apply(ctx, config) {
     };
   }
 
-  function doSummaryEdit(id, text) {
+  function doSummaryEdit(id, text, scope) {
     const t = String(text || "").trim();
     if (!t) return { ok: false, error: "摘要正文是空的" };
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const c = getDb();
-    const r = c.prepare("SELECT id FROM summaries WHERE id=?").get(Number(id));
+    const r = c.prepare(`SELECT id FROM summaries WHERE id=? AND ${scopeSql("summaries")}`)
+      .get(Number(id), sc.workspace_id, sc.role_id, sc.state);
     if (!r) return { ok: false, error: "没有这条摘要: " + id };
     c.exec("BEGIN");
     try {
@@ -787,9 +926,11 @@ export function apply(ctx, config) {
     return { ok: true, id: Number(id), chars: t.length, note: "编辑版走 edited_text 覆盖层，原始 summaries.text 未改动" };
   }
 
-  function doSummaryDelete(id) {
+  function doSummaryDelete(id, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const c = getDb();
-    const r = c.prepare("SELECT id FROM summaries WHERE id=?").get(Number(id));
+    const r = c.prepare(`SELECT id FROM summaries WHERE id=? AND ${scopeSql("summaries")}`)
+      .get(Number(id), sc.workspace_id, sc.role_id, sc.state);
     if (!r) return { ok: false, error: "没有这条摘要: " + id };
     c.exec("BEGIN");
     try {
@@ -889,9 +1030,18 @@ export function apply(ctx, config) {
       const rawHead = nl >= 0 ? sec.slice(0, nl) : sec;
       const body = nl >= 0 ? sec.slice(nl + 1).trim() : "";
       const pinned = /\bpinned\b/i.test(rawHead);
-      const at = rawHead.replace(/\s*[·•-]\s*pinned.*$/i, "").trim();
+      // 条目头形如「2026-12-25 10:30 · ws=abc · role=r1」，旧条目没有这两段，都按 '' 处理。
+      const wsMatch = rawHead.match(/·\s*ws=([^\s·]*)/i);
+      const workspaceId = wsMatch ? wsMatch[1] : "";
+      const roleMatch = rawHead.match(/·\s*role=([^\s·]*)/i);
+      const roleId = roleMatch ? roleMatch[1] : "";
+      const at = rawHead
+        .replace(/\s*[·•-]\s*pinned.*$/i, "")
+        .replace(/\s*·\s*ws=[^\s·]*/i, "")
+        .replace(/\s*·\s*role=[^\s·]*/i, "")
+        .trim();
       const fields = {};
-      const chunks = body.split(/\n### /).slice(1);
+      const chunks = body.split(/\n?### /).slice(1);
       for (const c of chunks) {
         const i = c.indexOf("\n");
         const name = (i >= 0 ? c.slice(0, i) : c).trim();
@@ -904,15 +1054,18 @@ export function apply(ctx, config) {
       const legacy = !chunks.length;
       const event = legacy ? body : (fields.event || "");
       const text = [event, fields.state ? "当时状态：" + fields.state : "", fields.felt ? "当时怎么想：" + fields.felt : "", fields.later ? "后来怎么看：" + fields.later : ""].filter(Boolean).join("\n");
-      return { at, pinned, event, state: fields.state || "", felt: fields.felt || "", later: fields.later || "", complete: !!(fields.felt || "").trim() && !!(fields.later || "").trim(), text };
+      return { at, pinned, workspaceId, roleId, event, state: fields.state || "", felt: fields.felt || "", later: fields.later || "", complete: !!(fields.felt || "").trim() && !!(fields.later || "").trim(), text };
     }).reverse();
   }
 
-  function doMemoirAppend(text, opts = {}) {
+  function doMemoirAppend(text, opts = {}, scope) {
     const t = String(text ?? opts.event ?? "").trim();
     if (!t) return { ok: false, error: "回忆录「发生了什么」是空的" };
+    const sc = scope || resolveScope(undefined, undefined, lastSession, { write: true });
     const now = new Date();
-    const head = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+    const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+    // 条目头同时写 ws 和 role：回忆录按角色级隔离，两个维度都相同才算同一范围。
+    const head = `${stamp}${sc.workspace_id ? " · ws=" + sc.workspace_id : ""}${sc.role_id ? " · role=" + sc.role_id : ""}`;
     const state = String(opts.state ?? "").trim();
     const felt = String(opts.felt ?? "").trim();
     const later = String(opts.later ?? "").trim();
@@ -922,14 +1075,18 @@ export function apply(ctx, config) {
       if (!fs.existsSync(MEMOIR_PATH)) fs.writeFileSync(MEMOIR_PATH, "# 回忆录\n", "utf8");
       fs.appendFileSync(MEMOIR_PATH, block, "utf8");
     } catch (e) { return { ok: false, error: humanizeError(e, "写回忆录") }; }
-    audit("memoir-append", { chars: t.length, pinned });
+    audit("memoir-append", { chars: t.length, pinned }, sc);
     return { ok: true, file: MEMOIR_PATH, chars: t.length, at: head, pinned, note: "三段式条目已追加；后两段留空时可稍后由聪 / 梵补" };
   }
 
-  function doMemoirDraft(k) {
+  function doMemoirDraft(k, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const c = getDb();
-    const cores = c.prepare("SELECT id,at,text,tags FROM core WHERE pinned=1 ORDER BY at DESC LIMIT ?").all(Math.max(1, Math.min(20, Number(k) || 8)));
-    const sums = c.prepare("SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text FROM summaries ORDER BY at DESC LIMIT ?").all(Math.max(1, Math.min(10, Number(k) || 5)));
+    // 起草也按范围取料，否则会把别的角色的核心记忆和摘要抄进这篇回忆录草稿。
+    const cores = c.prepare(`SELECT id,at,text,tags FROM core WHERE pinned=1 AND ${scopeSql("core")} ORDER BY at DESC LIMIT ?`)
+      .all(sc.workspace_id, sc.role_id, sc.state, Math.max(1, Math.min(20, Number(k) || 8)));
+    const sums = c.prepare(`SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text FROM summaries WHERE ${scopeSql("summaries")} ORDER BY at DESC LIMIT ?`)
+      .all(sc.workspace_id, sc.role_id, sc.state, Math.max(1, Math.min(10, Number(k) || 5)));
     if (!cores.length && !sums.length) {
       return { ok: false, error: "没有核心记忆也没有压缩摘要，起草不了。先 core-add 或等 DSH 压缩一次。" };
     }
@@ -944,27 +1101,33 @@ export function apply(ctx, config) {
       lines.push(`## 候选 ${n} · 来自压缩摘要 #${r.id} · ${shortTime(r.at)}`, "", "### 发生了什么", String(r.text || "").slice(0, 1200), "", "### 当时状态", "", "", "### 当时怎么想", "", "", "### 后来怎么看", "", "");
     }
     lines.push("---", "", "（草稿，未生效）", "");
-    try { fs.writeFileSync(MEMOIR_DRAFT_PATH, lines.join("\n"), "utf8"); }
+    const draftPath = memoirDraftPath(sc);
+    try { fs.writeFileSync(draftPath, lines.join("\n"), "utf8"); }
     catch (e) { return { ok: false, error: humanizeError(e, "起草回忆录") }; }
-    audit("memoir-draft", { cores: cores.length, summaries: sums.length });
+    audit("memoir-draft", { cores: cores.length, summaries: sums.length }, sc);
     return {
-      ok: true, file: MEMOIR_DRAFT_PATH, candidates: n,
+      ok: true, file: draftPath, candidates: n,
       note: "草稿已生成：每条只有第一段，后两段等你 / 聪补；按条确认后再 append 进 memoir.md",
     };
   }
 
-  function doMemoirRead(k) {
+  function doMemoirRead(k, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     let raw = "";
     try { raw = fs.readFileSync(MEMOIR_PATH, "utf8"); }
-    catch { return { ok: true, exists: false, entries: [], note: "还没有回忆录，memoir-append 写第一条。" }; }
-    const all = parseMemoirEntries(raw);
-    const entries = all.slice(0, Math.max(1, Math.min(20, Number(k) || 5))).map((e) => ({ at: e.at, pinned: e.pinned, text: e.text.slice(0, 400) }));
-    return { ok: true, exists: true, file: MEMOIR_PATH, total: all.length, entries };
+    catch { return { ok: true, exists: false, entries: [], scope: sc, note: "还没有回忆录，memoir-append 写第一条。" }; }
+    // 回忆录是单文件，但读的时候必须按范围过滤：workspace 和 role 两维都相同才算同一范围。
+    // 旧条目没有 role 段，roleId 为 ''，只归默认范围。
+    const scoped = parseMemoirEntries(raw).filter((e) => (e.workspaceId || "") === sc.workspace_id && (e.roleId || "") === sc.role_id);
+    const entries = scoped.slice(0, Math.max(1, Math.min(20, Number(k) || 5))).map((e) => ({ at: e.at, pinned: e.pinned, text: e.text.slice(0, 400) }));
+    return { ok: true, exists: true, file: MEMOIR_PATH, total: scoped.length, entries, scope: sc };
   }
 
   // ---- v0.4 「能看」：面板的三个只读列表；不改库，不做编辑 ----
-  function doCoreView() {
-    const rows = getDb().prepare("SELECT id,at,session_id,text,tags FROM core WHERE pinned=1 ORDER BY at DESC LIMIT 200").all();
+  function doCoreView(scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
+    const rows = getDb().prepare(`SELECT id,at,session_id,text,tags FROM core WHERE pinned=1 AND ${scopeSql("core")} ORDER BY at DESC LIMIT 200`)
+      .all(sc.workspace_id, sc.role_id, sc.state);
     return {
       ok: true, count: rows.length,
       items: rows.map((r) => ({
@@ -975,8 +1138,10 @@ export function apply(ctx, config) {
     };
   }
 
-  function doSummaryView() {
-    const rows = getDb().prepare("SELECT id,at,session_id,seq,COALESCE(edited_text, text) AS text,shadowed_token_count FROM summaries ORDER BY at DESC LIMIT 50").all();
+  function doSummaryView(scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
+    const rows = getDb().prepare(`SELECT id,at,session_id,seq,COALESCE(edited_text, text) AS text,shadowed_token_count FROM summaries WHERE ${scopeSql("summaries")} ORDER BY at DESC LIMIT 50`)
+      .all(sc.workspace_id, sc.role_id, sc.state);
     return {
       ok: true, count: rows.length,
       items: rows.map((r) => ({
@@ -988,13 +1153,16 @@ export function apply(ctx, config) {
     };
   }
 
-  function doMemoirView() {
+  function doMemoirView(scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     let raw = "";
     try { raw = fs.readFileSync(MEMOIR_PATH, "utf8"); } catch {}
-    const items = parseMemoirEntries(raw);
+    const items = parseMemoirEntries(raw).filter((e) => (e.workspaceId || "") === sc.workspace_id && (e.roleId || "") === sc.role_id);
+    // 草稿按范围分文件，读自己范围的那份；旧全局 memoir.draft.md 不再读取。
+    const draftFile = memoirDraftPath(sc);
     let draft = null;
-    try { if (fs.existsSync(MEMOIR_DRAFT_PATH)) draft = fs.readFileSync(MEMOIR_DRAFT_PATH, "utf8"); } catch {}
-    return { ok: true, exists: items.length > 0, total: items.length, items, draft, draftFile: MEMOIR_DRAFT_PATH };
+    try { if (fs.existsSync(draftFile)) draft = fs.readFileSync(draftFile, "utf8"); } catch {}
+    return { ok: true, exists: items.length > 0, total: items.length, items, draft, draftFile, scope: sc };
   }
 
   // ---- v0.3 ④：wake 恢复包 ----
@@ -1295,19 +1463,28 @@ export function apply(ctx, config) {
     return promptState;
   }
 
-  function doWake(agent) {
+  function doWake(agent, scope) {
+    const sc = scope || resolveScope(undefined, undefined, agent?.session || lastSession);
     const c = getDb();
-    const cores = c.prepare("SELECT id,at,text,tags FROM core WHERE pinned=1 ORDER BY at DESC LIMIT 10").all();
-    const sums = c.prepare("SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text FROM summaries ORDER BY at DESC LIMIT 3").all();
-    const recent = c.prepare(`SELECT session_id, max(ts) AS lastTs, count(*) AS n FROM mem_fts GROUP BY session_id ORDER BY lastTs DESC LIMIT 5`).all();
+    const cores = c.prepare(`SELECT id,at,text,tags FROM core WHERE pinned=1 AND ${scopeSql("core")} ORDER BY at DESC LIMIT 10`)
+      .all(sc.workspace_id, sc.role_id, sc.state);
+    const sums = c.prepare(`SELECT id,at,seq,session_id,COALESCE(edited_text, text) AS text FROM summaries WHERE ${scopeSql("summaries")} ORDER BY at DESC LIMIT 3`)
+      .all(sc.workspace_id, sc.role_id, sc.state);
+    const recent = c.prepare(`SELECT session_id, max(ts) AS lastTs, count(*) AS n FROM mem_fts
+      WHERE COALESCE(workspace_id,'')=? AND COALESCE(role_id,'')=? AND COALESCE(scope_state,'scoped')=?
+      GROUP BY session_id ORDER BY lastTs DESC LIMIT 5`).all(sc.workspace_id, sc.role_id, sc.state);
     let memoir = [];
     try {
       const raw = fs.readFileSync(MEMOIR_PATH, "utf8");
-      memoir = parseMemoirEntries(raw).slice(0, 5).map((e) => ({ at: e.at, pinned: e.pinned, text: e.text.slice(0, 240) }));
+      memoir = parseMemoirEntries(raw)
+        .filter((e) => (e.workspaceId || "") === sc.workspace_id && (e.roleId || "") === sc.role_id)
+        .slice(0, 5)
+        .map((e) => ({ at: e.at, pinned: e.pinned, text: e.text.slice(0, 240) }));
     } catch {}
     const goals = activeGoals(agent);
     const pack = {
       ok: true,
+      scope: sc,
       generatedAt: new Date().toLocaleString("zh-CN", { hour12: false }),
       coreMemories: cores.map((r) => ({ id: r.id, at: shortTime(r.at), tags: r.tags || null, text: String(r.text || "").slice(0, 300) })),
       memoir,
@@ -1316,7 +1493,7 @@ export function apply(ctx, config) {
       goals,
       note: "这是启动恢复包，读一次即可；本插件不会每轮自动注入。",
     };
-    audit("wake", { cores: cores.length, memoir: memoir.length, summaries: sums.length, goals: goals.available ? goals.count : -1 });
+    audit("wake", { cores: cores.length, memoir: memoir.length, summaries: sums.length, goals: goals.available ? goals.count : -1 }, sc);
     return pack;
   }
 
@@ -1377,12 +1554,15 @@ export function apply(ctx, config) {
   }
 
   // v0.2 新增：只读导出。不复制原文（只导出索引里已有的展示文本），不动原库。
-  function doExport(sessionId, format) {
+  function doExport(sessionId, format, scope) {
+    const sc = scope || resolveScope(undefined, undefined, lastSession);
     const c = getDb();
     const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
     const rows = sessionId
-      ? c.prepare("SELECT rowid AS id, session_id, seq, ts, role, text FROM mem_fts WHERE session_id=? ORDER BY seq").all(sessionId)
-      : c.prepare("SELECT rowid AS id, session_id, seq, ts, role, text FROM mem_fts ORDER BY session_id, seq").all();
+      ? c.prepare(`SELECT rowid AS id, session_id, seq, ts, role, text FROM mem_fts
+          WHERE session_id=? AND ${scopeSql("mem_fts", sc)} ORDER BY seq`).all(sessionId, sc.workspace_id, sc.role_id, sc.state)
+      : c.prepare(`SELECT rowid AS id, session_id, seq, ts, role, text FROM mem_fts
+          WHERE ${scopeSql("mem_fts", sc)} ORDER BY session_id, seq`).all(sc.workspace_id, sc.role_id, sc.state);
     if (!rows.length) return { ok: false, error: "没有可导出的记忆" + (sessionId ? "（这个会话还没 sync？）" : "") };
     const file = path.join(EXPORT_DIR, `memory-${sessionId ? shortSession(sessionId) + "-" : ""}${stamp}.jsonl`);
     const lines = rows.map((r) => JSON.stringify({
@@ -1508,9 +1688,11 @@ export function apply(ctx, config) {
       try {
         const u = new URL(req.url || "/", "http://127.0.0.1");
         const kind = String(u.searchParams.get("kind") || "");
-        if (kind === "core") payload = doCoreView();
-        else if (kind === "summaries") payload = doSummaryView();
-        else if (kind === "memoir") payload = doMemoirView();
+        // 面板没有 exec.agent，范围取最近一次会话上下文；取不到就落默认桶，不能跨范围整篇返回。
+        const sc = resolveScope(undefined, undefined, lastSession);
+        if (kind === "core") payload = doCoreView(sc);
+        else if (kind === "summaries") payload = doSummaryView(sc);
+        else if (kind === "memoir") payload = doMemoirView(sc);
         else { code = 400; payload = { ok: false, error: "kind 必须是 core / summaries / memoir" }; }
       } catch (e) {
         code = 500;
@@ -1711,8 +1893,10 @@ export function apply(ctx, config) {
       });
       if (!gate.ok) return reply(gate.code || 409, { ok: false, error: gate.error });
 
+      // 面板没有 exec.agent，范围按最近一次会话上下文显式解析后传入，不靠 doSummaryEdit 内部兜底。
+      const sc = resolveScope(undefined, undefined, lastSession);
       let out;
-      try { out = doSummaryEdit(id, text); }
+      try { out = doSummaryEdit(id, text, sc); }
       catch (e) { return reply(500, { ok: false, error: humanizeError(e, "摘要编辑") }); }
       if (out?.ok === false) return reply(404, out);
       return reply(200, out);
@@ -1749,8 +1933,10 @@ export function apply(ctx, config) {
       });
       if (!gate.ok) return reply(gate.code || 409, { ok: false, error: gate.error });
 
+      // 同 sendSummary：范围在这里算好显式传下去，避免落到「最近会话」的隐式位置。
+      const sc = resolveScope(undefined, undefined, lastSession);
       let out;
-      try { out = doCoreUpdate(id, text); }
+      try { out = doCoreUpdate(id, text, undefined, sc); }
       catch (e) { return reply(500, { ok: false, error: humanizeError(e, "核心记忆编辑") }); }
       if (out?.ok === false) return reply(404, out);
       return reply(200, out);
@@ -1880,31 +2066,35 @@ export function apply(ctx, config) {
       if (exec?.agent?.session) { lastSession = exec.agent.session; lastSessionId = exec.agent.id || sessionId; }
       let res;
       try {
+        // 范围口径：显式传参优先，其次取当前会话对象；都拿不到时读查默认桶、写标 unscoped。
+        const sessionObj = exec?.agent?.session || lastSession;
+        const scope = resolveScope(a.workspaceId, a.roleId, sessionObj);
+        const writeScope = resolveScope(a.workspaceId, a.roleId, sessionObj, { write: true });
         switch (a.action) {
-          case "status": res = doStatus(sessionId, exec?.agent?.session); break;
-          case "sync": res = doSync(sessionId, !!a.dryRun); break;
-          case "search": res = doSearch(a.query || "", a.limit); break;
-          case "bring": res = doBring(a.id); break;
+          case "status": res = doStatus(sessionId, exec?.agent?.session, scope); break;
+          case "sync": res = doSync(sessionId, !!a.dryRun, false, writeScope); break;
+          case "search": res = doSearch(a.query || "", a.limit, scope); break;
+          case "bring": res = doBring(a.id, scope); break;
           case "snapshot": res = doSnapshot(a.note); break;
           case "rollback": res = doRollback(a.id); break;
-          case "block": res = doBlock(a.id, a.note); break;
+          case "block": res = doBlock(a.id, a.note, scope); break;
           case "log": res = doLog(a.limit); break;
-          case "export": res = doExport(a.sessionId || null, "jsonl"); break;
+          case "export": res = doExport(a.sessionId || null, "jsonl", scope); break;
           case "check": res = doCheck(); break;
           case "guide": res = doGuide(); break;
-          case "core-add": res = doCoreAdd(a.text, a.tags, sessionId); break;
-          case "core-list": res = doCoreList(a.limit); break;
-          case "core-remove": res = doCoreRemove(a.id); break;
-          case "core-update": res = doCoreUpdate(a.id, a.text, a.tags); break;
-          case "core-delete": res = doCoreDelete(a.id); break;
-          case "summary-list": res = doSummaryList(a.sessionId || null, a.limit); break;
-          case "summary-add": res = doArchiveSummary({ data: { summary: a.text, compactionId: a.note }, time: Date.now() }, sessionId); break;
-          case "summary-edit": res = doSummaryEdit(a.id, a.text); break;
-          case "summary-delete": res = doSummaryDelete(a.id); break;
-          case "memoir-append": res = doMemoirAppend(a.text, a); break;
-          case "memoir-draft": res = doMemoirDraft(a.limit); break;
-          case "memoir-read": res = doMemoirRead(a.limit); break;
-          case "wake": res = doWake(exec?.agent); break;
+          case "core-add": res = doCoreAdd(a.text, a.tags, sessionId, writeScope); break;
+          case "core-list": res = doCoreList(a.limit, scope); break;
+          case "core-remove": res = doCoreRemove(a.id, writeScope); break;
+          case "core-update": res = doCoreUpdate(a.id, a.text, a.tags, writeScope); break;
+          case "core-delete": res = doCoreDelete(a.id, writeScope); break;
+          case "summary-list": res = doSummaryList(a.sessionId || null, a.limit, scope); break;
+          case "summary-add": res = doArchiveSummary({ data: { summary: a.text, compactionId: a.note }, time: Date.now() }, sessionId, writeScope); break;
+          case "summary-edit": res = doSummaryEdit(a.id, a.text, writeScope); break;
+          case "summary-delete": res = doSummaryDelete(a.id, writeScope); break;
+          case "memoir-append": res = doMemoirAppend(a.text, a, writeScope); break;
+          case "memoir-draft": res = doMemoirDraft(a.limit, scope); break;
+          case "memoir-read": res = doMemoirRead(a.limit, scope); break;
+          case "wake": res = doWake(exec?.agent, scope); break;
           case "backfill": res = doBackfill(a.sessionId || null, !!a.dryRun); break;
           case "pref-list": res = doPrefList(!!a.dryRun); break;
           case "pref-add": res = doPrefAdd(a.text, a.scope, sessionId, a.workspaceId || null); break;

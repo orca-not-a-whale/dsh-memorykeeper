@@ -4,7 +4,7 @@
 
 仓库：https://github.com/orca-not-a-whale/dsh-memorykeeper
 
-> v0.7.3（2026-12-30）· 偏好写入口全部接入一次性凭证 + `on/mute` 缺 id 修复 + 摘要回填逐条事务；手动为主 + 消息驱动增量同步 + 长期偏好
+> v0.8.0（2026-12-31）· 记忆范围两维（`workspace_id` / `role_id`）：`mem_fts` 重建、读写路口按范围过滤、`unscoped` 数据不进默认读范围；手动为主 + 消息驱动增量同步 + 长期偏好
 
 ## 原则
 
@@ -141,22 +141,36 @@
 - 摘要回填逐条事务：`summaries`、`summaries_fts`、`audit` 三写同生共死；重复 `compactionId` 先 `COMMIT` 再返回；写入失败 `ROLLBACK` 并记进 `errors`，统计口径不变
 - 面板会话缓存按 `session/event` 刷新，切换会话后不再拿旧缓存
 
+## v0.8.0 新增（记忆范围隔离）
+
+- schema 5 → 6：`mem_fts`、`summaries`、`core`、`sessions`、`audit` 全部补 `workspace_id` / `role_id`；`mem_fts` / `summaries` / `core` / `sessions` 另加 `scope_state`（`scoped` / `unscoped`）
+- `mem_fts` 是 fts5 虚表，不能 `ALTER ADD COLUMN`：迁移时建 `mem_fts_v6`、按旧行回填空范围、`DROP` 旧表、`RENAME`；整个迁移包在一个事务里，失败 `ROLLBACK` 且不写版本号，旧表仍可读
+- 历史行一律落默认范围：`workspace_id=''`、`role_id=''`、`scope_state='scoped'`，不改写历史审计内容
+- 读路口按范围过滤：`search`、`bring`、`wake`、`status` 计数、`core-list`、`summary-list`、`memoir-read`、`export`；`bring` 跨范围一律按「不存在」回，不泄漏存在性
+- `status` 里的 `recentHits`、`lastSync`、`today`、`trend` 同样按范围过滤（`audit` 表已补 `scope_state` 列，历史审计行落默认范围）
+- 明确的库级例外，不按角色隔离：`snapshots` 数量、`health`、`storage` 字节数；`prefs` 仍是 `global` / `workspace` / `session` 三档
+- 写入侧范围来源：工具参数 `workspaceId` / `roleId` 优先，其次会话对象上的同名字段；两者都没有且**确实有会话上下文**时标 `unscoped`，默认读范围读不到，避免不同角色混进同一个默认桶；完全没有会话上下文的手动调用仍落默认桶
+- 显式传入非法范围（空串、非字符串、超过 128 字）直接报错，不静默兜底
+- `prefs` 这轮不加 `role_id`：偏好仍是 `global` / `workspace` / `session` 三档，workspace 级偏好由该工作区里的角色共享，不是角色隔离；要角色级偏好，下一轮单独改唯一索引
+- 回忆录按角色级隔离：只有 `workspace_id` 和 `role_id` 都相同才算同一范围，条目头同时写 `· ws=<workspace_id> · role=<role_id>`；旧条目缺这两段，都按空串归默认范围，`memoir-read`、`memoir-view`、`wake` 三处都按两维过滤
+- 回忆录草稿也按范围分文件：`memoir.draft.<短哈希>.md`，短哈希取自 `workspace_id + role_id`；旧的全局 `memoir.draft.md` 不再读写，留作废档
+
 ## 数据
 
-- `memorykeeper.db`：SQLite（FTS5，schema 5）
-  - `meta`（schemaVersion=5）
-  - `sessions`（last_seq）
-  - `mem_fts`（原文索引，text 最多 1200 字，仅用于展示）
-  - `summaries` + `summaries_fts`（压缩摘要，含 `edited_text` 覆盖层）
-  - `core` + `core_fts`（核心记忆）
+- `memorykeeper.db`：SQLite（FTS5，schema 6）
+  - `meta`（schemaVersion=6）
+  - `sessions`（last_seq、workspace_id、role_id、scope_state）
+  - `mem_fts`（原文索引，text 最多 1200 字，仅用于展示；含 workspace_id / role_id / scope_state）
+  - `summaries` + `summaries_fts`（压缩摘要，含 `edited_text` 覆盖层与范围列）
+  - `core` + `core_fts`（核心记忆，含范围列）
   - `prefs`（长期偏好）
-  - `audit`（append-only）、`blocked`、`snapshots`
-- `memoir.md` / `memoir.draft.md`：回忆录正式稿与草稿
+  - `audit`（append-only，含范围列）、`blocked`、`snapshots`
+- `memoir.md` / `memoir.draft.<短哈希>.md`：回忆录正式稿与按范围分文件的草稿；旧的全局 `memoir.draft.md` 不再读写
 - 索引坏了重跑 `sync` 即可，原文在会话日志里
 
 ## 测试
 
-宿主 Node 24.22.3 下执行 `node --test`，共 17 个文件、104 条用例，覆盖：
+宿主 Node 24.22.3 下执行 `node --test`，共 18 个文件、111 条用例，覆盖：
 
 | 文件 | 覆盖 |
 |---|---|
@@ -177,12 +191,14 @@
 | `tests/core-edit-route.test.mjs` | 核心记忆编辑入口：正文与 core_fts 同步、tags/pinned/at/session_id 保留；hash 不符/跨 kind/重放/过期回 409，传 tags 与参数缺失回 400，id 不存在回 404 且凭证作废，写库失败 500 并回滚 |
 | `tests/pref-token.test.mjs` | 偏好写入口八个动作都要求一次性凭证：缺凭证 400、重放 409、`pin`/`on` 绑目标布尔值、跨 kind 409、签发端参数校验、`on`/`mute` 无 id 也能正常消费 |
 | `tests/backfill-atomic.test.mjs` | 回填逐条事务：每条留审计、审计失败与索引失败整条回滚、部分成功不影响已提交行、dryRun 不写库也不留审计 |
+| `tests/scope.test.mjs` | schema 5→6 迁移补范围列与 `mem_fts` 重建、历史行落默认范围；`core` / `search` / `bring` / `memoir` / `status` 按范围隔离；`unscoped` 不进默认读范围；显式非法范围参数报错；回忆录按角色级隔离；回忆录草稿按范围分文件、不被别范围覆盖；`recentHits` 不跨范围 |
 
 测试只用临时 dataDir，不碰真实 `~/.dsh/memorykeeper`。
 
 ## 已知边界
 
-- 多角色 / 多工作区隔离（`role_id` / `workspace_id`）只在 `mem_extra` 与 `prefs` 预留，`mem_fts` 侧逻辑未启用
+- 多角色 / 多工作区隔离已落到 `mem_fts` / `summaries` / `core` / `sessions` / `audit`：读写路口都按 `workspace_id` + `role_id` 过滤，`unscoped` 数据不进默认读范围；回忆录按角色级隔离，草稿按范围分文件
+- 库级读数不按角色隔离，属明确例外：`snapshots` 数量、`health`、`storage` 字节数；`prefs` 仍按 `global` / `workspace` / `session` 分档，workspace 级偏好由工作区内角色共享
 - 偏好注入默认关闭，需要 `pref-on` 打开；不开则完全不进 system prompt
 - 面板写入口覆盖偏好审核、摘要编辑、核心记忆编辑三类；三者的写路径都要求先取一次性凭证
 - 没有向量检索、时间衰减、加密

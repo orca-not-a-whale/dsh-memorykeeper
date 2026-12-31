@@ -42,7 +42,7 @@ test("v3 -> 最新：迁移前快照登记进 snapshots 表且文件存在", asy
 
   // 第一次调用触发懒迁移
   const status = await call(tools, { action: "status" });
-  assert.equal(status.schemaVersion, 5);
+  assert.equal(status.schemaVersion, 6);
 
   const db = new DatabaseSync(path.join(dir, "memorykeeper.db"));
   const cols = db.prepare("PRAGMA table_info(summaries)").all().map((x) => x.name);

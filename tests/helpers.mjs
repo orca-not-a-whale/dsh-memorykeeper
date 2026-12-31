@@ -41,13 +41,16 @@ export async function call(tools, args, exec = {}) {
 // 最小可用服务：Web 路由、水位、提示词分节
 export function quietServices() {
   const sections = [];
+  // 捕获面板路由，测试可以直接调 handler，不必真起 HTTP 服务
+  const routes = [];
   return {
-    webServer: { register() { return () => {}; } },
+    webServer: { register(def) { routes.push(def); return () => {}; } },
     tokenMeter: { contextPressure() { return { pressureTokens: 100, contextWindow: 1000 }; } },
     systemPrompt: {
       getSectionOrder() { return 3000; },
       section(def) { sections.push(def); return () => {}; },
     },
     __sections: sections,
+    __routes: routes,
   };
 }

@@ -13,7 +13,7 @@ test("status：空库可跑，schemaVersion 与代码一致", async () => {
   const tools = await boot();
   const res = await call(tools, { action: "status" });
   assert.equal(res.ok, true);
-  assert.equal(res.schemaVersion, 5);
+  assert.equal(res.schemaVersion, 6);
   assert.equal(res.indexed, 0);
 });
 
